@@ -21,13 +21,18 @@ def body_features(positions, rotations, velocities, angular, bodies, anchor):
 
 
 class AMPFeatures:
-    def __init__(self, env):
-        from src.tasks.amp_loco.config.g1.rl_cfg import g1_wmrl_runner_cfg
-        cfg = g1_wmrl_runner_cfg()
+    def __init__(self, env, rl_cfg=None):
         self.kin = RobotKinematics(env)
         self.names = list(env.scene['robot'].body_names)
-        self.bodies = [self.names.index(n) for n in cfg.amp_body_names]
-        self.anchor = self.names.index(cfg.amp_anchor_name)
+        if rl_cfg is None:
+            if 'LINK_BASE' in self.names:
+                from src.tasks.amp_loco.config.t800.rl_cfg import t800_wmrl_runner_cfg
+                rl_cfg = t800_wmrl_runner_cfg()
+            else:
+                from src.tasks.amp_loco.config.g1.rl_cfg import g1_wmrl_runner_cfg
+                rl_cfg = g1_wmrl_runner_cfg()
+        self.bodies = [self.names.index(n) for n in rl_cfg.amp_body_names]
+        self.anchor = self.names.index(rl_cfg.amp_anchor_name)
 
     def __call__(self, state):
         return body_features(*self.kin(unpack(state)), self.bodies, self.anchor)
@@ -60,9 +65,9 @@ class ExpertPairs:
 
 
 class DifferentiableAMP:
-    def __init__(self, checkpoint, device):
-        self.discriminator=Discriminator(390,.1,[1024,512,256],device,task_reward_lerp=.75)
-        self.normalizer = Normalizer(195)
+    def __init__(self, checkpoint, device, feature_dim=195):
+        self.discriminator=Discriminator(feature_dim * 2,.1,[1024,512,256],device,task_reward_lerp=.75)
+        self.normalizer = Normalizer(feature_dim)
         self.normalization_mode = 'raw' if checkpoint is None else checkpoint.get('amp_normalization', 'legacy_normalized')
         if checkpoint is not None:
             self.discriminator.load_state_dict(checkpoint['discriminator_state_dict'])

@@ -151,7 +151,7 @@ class TaskImagination:
             phase=torch.stack((angle.sin(),angle.cos()),-1)
             phase=torch.where(command.norm(dim=-1,keepdim=True)<.1,torch.zeros_like(phase),phase)
             frame=torch.cat((frame[:,:9],phase,frame[:,11:]),-1)
-        frame = torch.cat((frame[:, :action_start], action, frame[:, action_start+29:]), -1)
+        frame = torch.cat((frame[:, :action_start], action, frame[:, action_start+action.shape[-1]:]), -1)
         history = torch.cat((history[:, 1:], frame[:, None]), 1)
         timeout = next_task['episode_step'] >= self.heads.max_episode_steps
         cont = torch.where(timeout, torch.zeros_like(death), torch.sigmoid(-death))

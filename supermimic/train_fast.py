@@ -61,7 +61,7 @@ def arguments(argv=None):
     previous_task=checkpoint['config'].get('task_id','Unitree-G1-AMP-Flat') if checkpoint else 'Unitree-G1-AMP-Flat'
     if checkpoint and a.task is not None and a.task!=previous_task:p.error('Resume task mismatch')
     a.task=a.task or previous_task
-    if a.evaluate and a.task!='Unitree-G1-AMP-Flat':p.error('Fixed recovery evaluation supports AMP Flat only')
+    if a.evaluate and a.task not in ('Unitree-G1-AMP-Flat', 'EngineAI-T800-AMP-Flat'):p.error('Fixed recovery evaluation supports AMP Flat only')
     if a.test_seeds is None:a.test_seeds=[a.seed]
     if a.precision not in ('fp32','tf32','bf16'):p.error('precision: fp32, tf32 or bf16')
     if a.num_envs<16 or a.batch_size<8 or a.wm_batch_size<1:p.error('Need >=16 envs, >=8 actor batch, positive WM batch')
@@ -80,7 +80,7 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
     config={k:str(v) if isinstance(v,Path) else v for k,v in vars(a).items()}
     config['resume_semantics']='restore learning state and RNG; start fresh simulator episodes and refill replay'
     config['task_id']=a.task
-    learned_task=a.task!='Unitree-G1-AMP-Flat'
+    learned_task=a.task not in ('Unitree-G1-AMP-Flat', 'EngineAI-T800-AMP-Flat')
     use_amp='-AMP-' in a.task
     config['task_model']='learned observation/reward/termination' if learned_task else 'analytic AMP/recovery'
     config['task']='WMRL scratch; startup DR on, random interval pushes off'
@@ -99,12 +99,12 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
     torch.set_float32_matmul_precision('highest')
     ck=resume
     from supermimic.core.task_model import TaskWorldModel, TaskHeads, TaskImagination
-    amp=DifferentiableAMP(ck,a.device) if use_amp else None
+    import src.tasks
+    from mjlab.tasks.registry import load_env_cfg, load_rl_cfg
+    from supermimic.cli import configure_defaults
+    rl_cfg=load_rl_cfg(a.task)
     if env_cfg is None:
-        import src.tasks
-        from mjlab.tasks.registry import load_env_cfg, load_rl_cfg
-        from supermimic.cli import configure_defaults
-        cfg,_=configure_defaults(a.task,load_env_cfg(a.task),load_rl_cfg(a.task))
+        cfg,rl_cfg=configure_defaults(a.task,load_env_cfg(a.task),rl_cfg)
     else:cfg=copy.deepcopy(env_cfg)
     cfg.seed=a.seed;cfg.scene.num_envs=a.num_envs
     env=CaptureEnv(cfg=cfg,device=a.device);env.learned_task=learned_task
@@ -121,8 +121,11 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
         policy,norm=load_policy(a.resume,a.device) if resume else create_policy(
             a.device,env.obs_buf['actor'].shape[-1],env.obs_buf['critic'].shape[-1],env.action_manager.action.shape[-1])
         heads=TaskHeads(env) if learned_task else RecoveryHeads(env)
-        features=AMPFeatures(env) if use_amp else None
-        experts=features.experts(ROOT/'src/assets/motions/g1/amp',a.device,heads.dt) if use_amp else None
+        features=AMPFeatures(env,rl_cfg) if use_amp else None
+        amp=DifferentiableAMP(ck,a.device,feature_dim=len(features.bodies)*15) if use_amp else None
+        motion_dir=(Path(rl_cfg.amp_motion_files) if rl_cfg is not None and getattr(rl_cfg,'amp_motion_files','')
+                    else ROOT/'src/assets/motions/g1/amp')
+        experts=features.experts(motion_dir,a.device,heads.dt) if use_amp else None
         model_class=TaskWorldModel if learned_task else WorldModel
         if resume:
             wm=model_class(**ck['architecture']).to(a.device);wm.load_state_dict(ck['world_model'])

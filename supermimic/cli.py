@@ -6,7 +6,8 @@ from mjlab.utils.os import get_checkpoint_path
 
 
 SUPPORTED_TASKS = ('Unitree-G1-AMP-Flat', 'Unitree-G1-AMP-Rough',
-                   'Unitree-G1-Flat', 'Unitree-G1-Rough')
+                   'Unitree-G1-Flat', 'Unitree-G1-Rough',
+                   'EngineAI-T800-AMP-Flat', 'EngineAI-T800-AMP-Rough')
 
 
 @dataclass
@@ -47,7 +48,9 @@ def configure_defaults(task_id,env,agent):
     agent.experiment_name={'Unitree-G1-AMP-Flat':'g1_supermimic_locomotion',
                            'Unitree-G1-AMP-Rough':'g1_supermimic_amp_rough',
                            'Unitree-G1-Flat':'g1_supermimic_velocity_flat',
-                           'Unitree-G1-Rough':'g1_supermimic_velocity_rough'}[task_id]
+                           'Unitree-G1-Rough':'g1_supermimic_velocity_rough',
+                           'EngineAI-T800-AMP-Flat':'t800_supermimic_locomotion',
+                           'EngineAI-T800-AMP-Rough':'t800_supermimic_amp_rough'}[task_id]
     agent.save_interval=1000
     agent.load_checkpoint='last.pt'
     agent.num_steps_per_env=2
@@ -82,7 +85,7 @@ def build_arguments(task_id,cfg,log_dir,device):
         elif key not in allowed and value!=expected[key]:changed.append(key)
     if changed:raise ValueError('Unsupported SuperMimic agent overrides: '+', '.join(changed))
     agent,sm=cfg.agent,cfg.supermimic
-    if sm.evaluate and task_id!='Unitree-G1-AMP-Flat':
+    if sm.evaluate and task_id not in ('Unitree-G1-AMP-Flat', 'EngineAI-T800-AMP-Flat'):
         raise ValueError('Fixed recovery evaluation supports AMP Flat only; use scripts/play.py for other tasks')
     args=['--task',task_id,'--output',str(log_dir),'--updates',str(agent.max_iterations),'--device',device,
           '--checkpoint-every',str(agent.save_interval),'--logger','tensorboard','--checkpoint-prefix','model',

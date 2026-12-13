@@ -120,7 +120,9 @@ class PhysicsCollector:
         self.env = env
         self.episode_ids = torch.zeros(env.num_envs, device=env.device, dtype=torch.long)
         robot = env.scene["robot"]
-        torso = name_indices(list(robot.body_names), ["torso_link"])[0]
+        body_names = list(robot.body_names)
+        torso_name = "torso_link" if "torso_link" in body_names else "LINK_WAIST_YAW"
+        torso = name_indices(body_names, [torso_name])[0]
         self.torso_id = int(robot.indexing.body_ids[torso])
         self.context_schema = {
             "geom_friction": env.sim.model.geom_friction.shape[1] * 3,

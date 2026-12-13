@@ -10,14 +10,17 @@ class VelocityHeads:
     def __init__(self, env):
         self.kin = RobotKinematics(env)
         robot = env.scene['robot']
-        self.torso = list(robot.body_names).index('torso_link')
+        body_names = list(robot.body_names)
+        torso_name = 'torso_link' if 'torso_link' in body_names else 'LINK_WAIST_YAW'
+        self.torso = body_names.index(torso_name)
         self.q0 = robot.data.default_joint_pos[0].clone()
         self.qd0 = robot.data.default_joint_vel[0].clone()
         self.limits = robot.data.soft_joint_pos_limits[0].clone()
         self.dt = env.step_dt
         terms = env.observation_manager._group_obs_term_cfgs['actor']
         # Channel-wise observation noise from the configured task.
-        sizes=(3,3,3,29,29,29)
+        ndof = len(robot.joint_names)
+        sizes=(3,3,3,ndof,ndof,ndof)
         lower=[];upper=[]
         enabled=env.cfg.observations['actor'].enable_corruption
         for term,size in zip(terms,sizes,strict=True):
