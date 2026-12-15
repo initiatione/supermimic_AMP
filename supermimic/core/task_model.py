@@ -9,6 +9,7 @@ from contextlib import nullcontext
 
 import torch
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from .world_model import WorldModel, DYNAMICS_KEYS, contact_targets
 from .normalization import RunningNorm
@@ -55,7 +56,7 @@ class TaskWorldModel(WorldModel):
         with torch.autocast('cuda', dtype=dtype) if dtype is not None else nullcontext():
             hidden = self.trunk(x)
             increments, contacts, task = self.dynamics(hidden), self.contact(hidden), self.task_head(hidden)
-        next_state = integrate(state, increments.float()*self.delta_std+self.delta_mean)
+        next_state = self.apply_dynamics(state, increments.float())
         task = task.float()
         frame = task[..., :self.frame_dim]*self.frame_norm.std()+self.frame_norm.mean
         reward = task[..., self.frame_dim]*self.reward_norm.std()[0]+self.reward_norm.mean[0]
@@ -68,7 +69,7 @@ class TaskWorldModel(WorldModel):
         return dict(super().architecture(), frame_dim=self.frame_dim, history_length=self.history_length)
 
 
-def task_rollout_loss(model, window):
+def task_rollout_loss(model, window, return_groups=False):
     """Eight-step physics loss plus supervised observation/reward/survival heads.
 
     Observation targets at episode boundaries are excluded. Rewards and terminal
@@ -77,24 +78,42 @@ def task_rollout_loss(model, window):
     state = window['state'][:, 0]
     targets = contact_targets(window)
     mask = window.get('_mask', torch.ones_like(window['terminated']))
-    physics, contact, auxiliary = [], [], []
+    pred_states, pred_logits, pred_frames, pred_rewards, pred_deaths, pred_counters = [], [], [], [], [], []
     for t in range(window['action'].shape[1]):
         state = torch.where(mask[:, t, None], state, window['state'][:, 0])
-        state, logits, frame, reward, death, counter = model.predict(state, window['action'][:, t], window['context'][:, t])
-        weight = mask[:, t].float()
-        error = delta(window['next_state'][:, t], state)/model.error_scale()
-        physics.append((error.square().mean(-1)*weight).mean())
-        contact.append((nn.functional.binary_cross_entropy_with_logits(
-            logits, targets[:, t], reduction='none').mean(-1)*weight).mean())
-        obs_error = ((frame-window['next_task/observation_history'][:, t, -1])/model.frame_norm.std()).square().mean(-1)
-        observation_valid = (~(window['terminated'][:, t] | window['truncated'][:, t])).float()*weight
-        obs_loss = (obs_error*observation_valid).sum()/observation_valid.sum().clamp_min(1)
-        reward_error = ((reward-window['reward'][:, t])/model.reward_norm.std()[0]).square()
-        death_loss = nn.functional.binary_cross_entropy_with_logits(death, window['terminated'][:, t].float(), reduction='none')
-        counter_error = ((counter-window['next_task/recovery_counter'][:, t])/250.).square()
-        auxiliary.append(obs_loss+((reward_error+death_loss+counter_error)*weight).mean())
-    p, c, a = map(lambda xs: torch.stack(xs).mean(), (physics, contact, auxiliary))
-    return p+.1*c+a, p.detach(), a.detach()
+        state, logits, frame, reward, death, counter = model.predict(
+            state, window['action'][:, t], window['context'][:, t])
+        pred_states.append(state)
+        pred_logits.append(logits)
+        pred_frames.append(frame)
+        pred_rewards.append(reward)
+        pred_deaths.append(death)
+        pred_counters.append(counter)
+    pred_states, pred_logits, pred_frames, pred_rewards, pred_deaths, pred_counters = map(
+        lambda xs: torch.stack(xs, dim=1),
+        (pred_states, pred_logits, pred_frames, pred_rewards, pred_deaths, pred_counters),
+    )
+    weight = mask.float()
+    if return_groups:
+        per_sample, group_mse = model.state_loss_and_groups(window['next_state'], pred_states, mask=mask)
+    else:
+        per_sample = model.state_loss(window['next_state'], pred_states)
+        group_mse = None
+    p = (per_sample * weight).mean()
+    c = (nn.functional.binary_cross_entropy_with_logits(
+        pred_logits, targets, reduction='none').mean(-1) * weight).mean()
+    obs_error = ((pred_frames - window['next_task/observation_history'][:, :, -1]) / model.frame_norm.std()).square().mean(-1)
+    observation_valid = (~(window['terminated'] | window['truncated'])).float() * weight
+    obs_loss = ((obs_error * observation_valid).sum(dim=0) / observation_valid.sum(dim=0).clamp_min(1.0)).mean()
+    reward_error = ((pred_rewards - window['reward']) / model.reward_norm.std()[0]).square()
+    death_loss = nn.functional.binary_cross_entropy_with_logits(pred_deaths, window['terminated'].float(), reduction='none')
+    counter_error = ((pred_counters - window['next_task/recovery_counter']) / 250.0).square()
+    a = obs_loss + ((reward_error + death_loss + counter_error) * weight).mean()
+    total = p + 0.1 * c + a
+    if return_groups:
+        stats = torch.cat((p.unsqueeze(0), a.unsqueeze(0), group_mse)).detach()
+        return total, stats
+    return total, p.detach(), a.detach()
 
 
 class TaskHeads:
@@ -112,22 +131,31 @@ class TaskHeads:
 
 class TaskImagination:
     def __init__(self, wm, actor, normalizer, critic, heads, amp=None, features=None,
-                 compile=False, precision='bf16', horizon=32, gamma=.99):
+                 compile=False, precision='bf16', horizon=32, gamma=.99, v_max=None,
+                 compile_mode='default', activation_checkpointing=False, chunk_size=8):
         self.wm, self.actor, self.normalizer, self.critic = wm, actor, normalizer, critic
         self.heads, self.amp, self.features = heads, amp, features
-        self.precision, self.horizon, self.gamma = precision, horizon, gamma
+        self.precision, self.horizon, self.gamma, self.v_max = precision, horizon, gamma, v_max
+        self.compile_mode = compile_mode
+        self.activation_checkpointing = bool(activation_checkpointing)
+        self.chunk_size = max(1, int(chunk_size))
         self.phase_period = None
         wm.mlp_dtype = torch.bfloat16 if precision=='bf16' else None
         critic.mlp_dtype = wm.mlp_dtype
         if amp is not None:
             from .normalization import TensorAMPNormalizer
             amp.normalizer = TensorAMPNormalizer(amp.normalizer, amp.device)
-        self.step = torch.compile(self._step, fullgraph=True) if compile else self._step
-        self.wm_loss = torch.compile(self._wm_loss, fullgraph=True) if compile else self._wm_loss
-        self.style_reward = torch.compile(self._style_reward, fullgraph=True) if compile and amp is not None else self._style_reward
+        self.step = torch.compile(self._step, fullgraph=True, mode=compile_mode) if compile else self._step
+        self.chunk_fn = self._run_chunk
+        self.wm_loss = torch.compile(self._wm_loss, fullgraph=True, mode=compile_mode) if compile else self._wm_loss
+        self.wm_loss_and_stats = torch.compile(self._wm_loss_and_stats, fullgraph=True, mode=compile_mode) if compile else self._wm_loss_and_stats
+        self.style_reward = torch.compile(self._style_reward, fullgraph=True, mode=compile_mode) if compile and amp is not None else self._style_reward
 
     def _wm_loss(self, window):
         return task_rollout_loss(self.wm, window)
+
+    def _wm_loss_and_stats(self, window):
+        return task_rollout_loss(self.wm, window, return_groups=True)
 
     def value_input(self, state, previous, context):
         return (self.wm.inputs(state, previous, context)-self.wm.input_mean)/self.wm.input_std
@@ -157,6 +185,23 @@ class TaskImagination:
         cont = torch.where(timeout, torch.zeros_like(death), torch.sigmoid(-death))
         return ns, history, action, next_task, reward.float(), cont.float()
 
+    def _run_chunk(self, state, history, previous, physics_context, step_dummy, *task_vals):
+        task = dict(zip(TASK_KEYS, task_vals, strict=True))
+        values_c, rewards_c, conts_c, actions_c, states_c = [], [], [], [], []
+        for _ in range(step_dummy.shape[0]):
+            context = task_context(physics_context, history, task, self.heads.max_episode_steps)
+            values_c.append(self.value_input(state, previous, context))
+            state, history, previous, task, reward, cont = self.step(state, history, previous, physics_context, task)
+            rewards_c.append(reward)
+            conts_c.append(cont)
+            actions_c.append(previous)
+            states_c.append(state)
+        stack = torch.stack
+        return (
+            state, history, previous, *(task[k] for k in TASK_KEYS),
+            stack(values_c), stack(rewards_c), stack(conts_c), stack(actions_c), stack(states_c),
+        )
+
     def _style_reward(self, states, rewards):
         from supermimic.mdp.amp import body_features
         h,b=rewards.shape
@@ -173,25 +218,45 @@ class TaskImagination:
         task = {k:starts['task/'+k][:, 0] for k in TASK_KEYS}
         dynamic_dim = history.shape[1]*history.shape[2]+8
         physics_context = starts['context'][:, 0, :-dynamic_dim]
-        values, rewards, continuations, actions = [], [], [], []
-        states = [state]
-        for _ in range(self.horizon):
-            context = task_context(physics_context, history, task, self.heads.max_episode_steps)
-            values.append(self.value_input(state, previous, context))
-            state, history, previous, task, reward, cont = self.step(state, history, previous, physics_context, task)
-            rewards.append(reward); continuations.append(cont); actions.append(previous); states.append(state)
+        n_task = len(TASK_KEYS)
+        step_pool = torch.empty(min(self.chunk_size, self.horizon), device=state.device, dtype=state.dtype)
+        values_chunks, rewards_chunks, conts_chunks, actions_chunks = [], [], [], []
+        states_chunks = [state[None]]
+        for s in range(0, self.horizon, self.chunk_size):
+            c_len = min(self.chunk_size, self.horizon - s)
+            args = (state, history, previous, physics_context, step_pool[:c_len], *(task[k] for k in TASK_KEYS))
+            if self.activation_checkpointing and torch.is_grad_enabled():
+                out = checkpoint(self.chunk_fn, *args, use_reentrant=False, preserve_rng_state=False)
+            else:
+                out = self.chunk_fn(*args)
+            state, history, previous = out[0], out[1], out[2]
+            task = dict(zip(TASK_KEYS, out[3:3+n_task], strict=True))
+            off = 3 + n_task
+            values_chunks.append(out[off])
+            rewards_chunks.append(out[off+1])
+            conts_chunks.append(out[off+2])
+            actions_chunks.append(out[off+3])
+            states_chunks.append(out[off+4])
         context = task_context(physics_context, history, task, self.heads.max_episode_steps)
-        values.append(self.value_input(state, previous, context))
-        x, rewards, cont = map(torch.stack, (values, rewards, continuations))
+        values_chunks.append(self.value_input(state, previous, context)[None])
+        cat = lambda xs: xs[0] if len(xs) == 1 else torch.cat(xs, dim=0)
+        x = cat(values_chunks)
+        rewards = cat(rewards_chunks)
+        cont = cat(conts_chunks)
+        actions = cat(actions_chunks)
+        states = cat(states_chunks)
         if self.amp is not None:
-            rewards,scores=self.style_reward(torch.stack(states),rewards)
+            rewards,scores=self.style_reward(states,rewards)
         else:
             scores=torch.zeros_like(rewards)
         alive = cont.cumprod(0)
         weights = torch.cat((torch.ones_like(alive[:1]), alive[:-1]), 0)
         discounts = self.gamma**torch.arange(self.horizon, device=state.device)[:, None]
         total = (discounts*weights*rewards).sum(0)
-        objective = total+self.gamma**self.horizon*alive[-1]*self.critic(x[-1])
+        value = self.critic(x[-1])
+        if self.v_max is not None:
+            value = value.clamp(max=self.v_max)
+        objective = total+self.gamma**self.horizon*alive[-1]*value
         return dict(objective=objective.mean(), task_return=total.mean(), critic_inputs=x,
-                    rewards=rewards, continuations=cont, imagined_actions=torch.stack(actions).detach(),
+                    rewards=rewards, continuations=cont, imagined_actions=actions.detach(),
                     recovery_mode_fraction=task['recovery_enabled'].float().mean(), style_score=scores.mean())

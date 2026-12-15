@@ -8,8 +8,10 @@ from .world_model import rollout_loss, DYNAMICS_KEYS
 @torch.no_grad()
 def fit_initial_statistics(wm, normalizer, replay, train_ids, batch=8192):
     """Fit only valid training transitions; holdout environments never enter stats."""
-    window = replay.sample(batch, 1, train_ids,
-                           ['state', 'next_state', 'action', 'context', 'task/observation_history', 'next_task/observation_history', 'reward', 'terminated', 'truncated'])
+    keys = ['state', 'next_state', 'action', 'context', 'task/observation_history']
+    if hasattr(wm, 'update_task_stats'):
+        keys += ['next_task/observation_history', 'reward', 'terminated', 'truncated']
+    window = replay.sample(batch, 1, train_ids, keys)
     if hasattr(wm, 'update_task_stats'):
         wm.update_task_stats(window['next_task/observation_history'], window['reward'],
                              ~(window['terminated'] | window['truncated']))
@@ -37,18 +39,16 @@ def pretrain(wm, optimizer, discriminator, collector, train_ids, holdout_ids,
     if loss_fn is None:
         loss_fn = lambda window: rollout_loss(wm, window)
     keys = getattr(wm, 'replay_keys', DYNAMICS_KEYS)
-    validation = replay.sample_prefix(batch, 8, holdout_ids, keys)
+    val_ids = holdout_ids if holdout_ids else train_ids
+    validation = replay.sample_prefix(batch, 8, val_ids, keys)
     with torch.no_grad():
         initial_loss = float(loss_fn(validation)[0])
     from .batching import world_model_update
     accumulator=0.
     for step in range(1, updates + 1):
         accumulator+=1/utd; count=int(accumulator); accumulator-=count
-        torch.set_float32_matmul_precision('highest')
         collector.collect(count, 0)
-        torch.set_float32_matmul_precision('high' if precision in ('tf32','bf16') else 'highest')
-        for _ in range(wm_batches):
-            window = replay.sample_prefix(batch, 8, train_ids, keys)
+        for window in replay.sample_prefix_batches(wm_batches, batch, 8, train_ids, keys):
             loss=world_model_update(wm,optimizer,window,loss_fn,microbatch)
         metrics = discriminator.update(replay, train_ids, batch, return_tensors=True) if discriminator is not None else {}
         if step == 1 or step % log_every == 0 or step == updates:

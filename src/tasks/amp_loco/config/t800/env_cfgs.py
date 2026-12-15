@@ -100,8 +100,11 @@ def t800_amp_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   cfg.events["foot_friction"].params["asset_cfg"].geom_names = geom_names
   cfg.events["base_com"].params["asset_cfg"].body_names = (anchor_name,)
 
-  cfg.events["init_motion_loader"].params["delay_reset_env_ratio"] = 0.4
+  cfg.events["init_motion_loader"].params["delay_reset_env_ratio"] = 0.5
   cfg.events["init_motion_loader"].params["max_delay_steps"] = 250
+  cfg.events["init_motion_loader"].params["recovery_fallen_only"] = True
+  cfg.events["init_motion_loader"].params["recovery_min_height"] = 0.62
+  cfg.events["init_motion_loader"].params["recovery_min_tilt_deg"] = 70.0
 
   _motion_base = os.path.join(
     os.path.dirname(__file__), "..", "..", "..", "..", "assets", "motions", "t800", "amp"
@@ -122,6 +125,8 @@ def t800_amp_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     params={"sensor_name": self_collision_cfg.name, "force_threshold": 10.0},
   )
   cfg.rewards["body_ang_vel_xy_l2"].params["body_cfg"].body_names = (root_name,)
+  cfg.rewards["track_root_height"].params["delay_env_rew_ratio"] = 5.0
+  cfg.terminations["bad_base_height"].params["minimum_height"] = 0.62
 
   cfg.observations["critic"].terms["body_pos_b"].params["anchor_cfg"].body_names = (anchor_name,)
   cfg.observations["critic"].terms["body_pos_b"].params["body_cfg"].body_names = body_names

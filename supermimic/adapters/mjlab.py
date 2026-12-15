@@ -8,7 +8,7 @@ from dataclasses import dataclass, fields
 
 import torch
 from mjlab.envs import ManagerBasedRlEnv
-from mjlab.utils.lab_api.math import quat_apply
+from supermimic.core.rotations import quat_apply
 
 from supermimic.contracts import PhysicsState
 from supermimic.mdp.observations import terminal_actor_history
@@ -64,12 +64,14 @@ class CaptureEnv(ManagerBasedRlEnv):
     """Capture snapshots at the existing reset boundary; no extra forward call."""
     _collecting = False
     terminal_snapshot = None
+    minimal_labels = False
+    skip_terminal_next_task = False
 
     def _reset_idx(self, env_ids=None):
         if self._collecting:
             ids = env_ids.clone()
             state, task = read_physics(self), read_task_metadata(self)
-            if not getattr(self, 'learned_task', False):
+            if not getattr(self, 'learned_task', False) and not getattr(self, 'skip_terminal_next_task', False):
                 task['observation_history'] = terminal_actor_history(self, state)
             # Learned-task observation loss masks terminal rows: reset observations
             # and stale terminal ray casts must never become prediction targets.
@@ -109,34 +111,46 @@ class PhysicsTransition:
 
 
 class PhysicsCollector:
-    def __init__(self, env: CaptureEnv):
+    def __init__(self, env: CaptureEnv, context_mode: str = "full"):
         if not isinstance(env, CaptureEnv):
             raise TypeError("PhysicsCollector requires CaptureEnv")
+        if context_mode not in ("compact", "full"):
+            raise ValueError(f"Unknown context_mode: {context_mode!r} (expected 'compact' or 'full')")
         # Events can change state after the capture boundary. Fail closed until
         # their semantics are explicitly represented in the dynamics contract.
         unsupported = [k for k, c in env.cfg.events.items() if c.mode in ("interval", "step")]
         if unsupported:
             raise ValueError(f"Disable unmodelled step/interval events: {unsupported}")
         self.env = env
+        self.context_mode = context_mode
         self.episode_ids = torch.zeros(env.num_envs, device=env.device, dtype=torch.long)
         robot = env.scene["robot"]
         body_names = list(robot.body_names)
         torso_name = "torso_link" if "torso_link" in body_names else "LINK_WAIST_YAW"
         torso = name_indices(body_names, [torso_name])[0]
         self.torso_id = int(robot.indexing.body_ids[torso])
-        self.context_schema = {
-            "geom_friction": env.sim.model.geom_friction.shape[1] * 3,
-            "torso_com_local": 3,
-            "encoder_bias": len(robot.joint_names),
-        }
+        if context_mode == "compact":
+            from supermimic.core.sim_context import SimContext
+            self.sim_context = SimContext.from_env(env)
+            self.context_schema = self.sim_context.schema
+        else:
+            self.sim_context = None
+            self.context_schema = {
+                "geom_friction": env.sim.model.geom_friction.shape[1] * 3,
+                "torso_com_local": 3,
+                "encoder_bias": len(robot.joint_names),
+            }
 
     def context(self):
         env = self.env
-        def expand(x):
-            return x.expand(env.num_envs, *x.shape[1:]).reshape(env.num_envs, -1)
-        context = torch.cat((expand(env.sim.model.geom_friction),
-                          expand(env.sim.model.body_ipos[:, self.torso_id]),
-                          expand(env.scene["robot"].data.encoder_bias)), -1).clone()
+        if self.sim_context is not None:
+            context = self.sim_context.read(env)
+        else:
+            def expand(x):
+                return x.expand(env.num_envs, *x.shape[1:]).reshape(env.num_envs, -1)
+            context = torch.cat((expand(env.sim.model.geom_friction),
+                              expand(env.sim.model.body_ipos[:, self.torso_id]),
+                              expand(env.scene["robot"].data.encoder_bias)), -1).clone()
         if getattr(env, "learned_task", False):
             from supermimic.core.task_model import task_context
             task = read_task_metadata(env)
@@ -171,6 +185,13 @@ def read_contact_labels(env):
     Force history covers physics substeps, not control-step history.
     Persist raw values as well as the exact task's contact-derived targets.
     """
+    if getattr(env, 'minimal_labels', False):
+        found = env.scene['feet_ground_contact'].data.found
+        collision_cfg = env.reward_manager.get_term_cfg('self_collisions')
+        return {
+            'feet_in_contact': (found > 0).clone(),
+            'self_collision_raw': collision_cfg.func(env, **collision_cfg.params).clone(),
+        }
     labels = {}
     for name in ('feet_ground_contact', 'self_collision'):
         sensor = env.scene[name]

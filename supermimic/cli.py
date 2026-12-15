@@ -2,6 +2,7 @@
 from dataclasses import dataclass,asdict
 from pathlib import Path
 from typing import Literal
+import torch
 from mjlab.utils.os import get_checkpoint_path
 
 
@@ -12,7 +13,7 @@ SUPPORTED_TASKS = ('Unitree-G1-AMP-Flat', 'Unitree-G1-AMP-Rough',
 
 @dataclass
 class SuperMimicConfig:
-    batch_size: int = 1024
+    batch_size: int | None = None
     wm_batch_size: int = 2048
     buffer_steps: int = 256
     warmup_steps: int = 64
@@ -21,14 +22,31 @@ class SuperMimicConfig:
     wm_pretrain_updates: int = 500
     wm_width: int = 2048
     exploration_initial: float = 0.1
-    exploration_final: float = 0.1
-    exploration_decay_updates: int = 5000
+    exploration_final: float | None = None
+    exploration_decay_updates: int | None = None
+    holdout_fraction: float | None = None
     wm_microbatch: int = 2048
-    actor_microbatch: int = 1024
+    actor_microbatch: int | None = None
     lr_decay_updates: int = 250000
     utd: float = 0.4
     discriminator_lr: float = 1e-5
-    precision: Literal['fp32','tf32','bf16'] = 'fp32'
+    precision: Literal['auto','fp32','tf32','bf16'] = 'auto'
+    dynamics_mode: Literal['auto','gencoord','local_increment'] = 'auto'
+    wm_loss_mode: Literal['auto','bryson','delta_std'] = 'auto'
+    optimizer: Literal['auto','muon','adam'] = 'auto'
+    context_mode: Literal['auto','compact','full'] = 'auto'
+    reset_sampling: Literal['auto','return','uniform'] = 'auto'
+    scale_actions: bool | None = None
+    encoder_bias_obs: bool | None = None
+    actor_layer_norm: bool | None = None
+    actor_hidden_dims: str | None = None
+    critic_value_clamp: float | None = None
+    critic_layer_norm: bool | None = None
+    cuda_graphs: bool = False
+    compile_mode: Literal['default','max-autotune-no-cudagraphs','reduce-overhead'] = 'default'
+    activation_checkpointing: bool = False
+    async_checkpoint: bool = True
+    slim_replay: bool = True
     compile: bool = True
     log_every: int = 50
     terminal_format: Literal['pretty','json'] = 'pretty'
@@ -36,6 +54,18 @@ class SuperMimicConfig:
     evaluate: bool = False
     bootstrap_only: bool = False
     seconds: int = 20
+
+
+def apply_encoder_bias_obs_cfg(env_cfg, enabled: bool) -> None:
+    if 'joint_pos' not in env_cfg.observations['actor'].terms:
+        return
+    jp_term = env_cfg.observations['actor'].terms['joint_pos']
+    if enabled and 'encoder_bias' in env_cfg.events:
+        jp_term.params = dict(jp_term.params or {}, biased=True)
+    elif jp_term.params and 'biased' in jp_term.params:
+        params = dict(jp_term.params)
+        params.pop('biased', None)
+        jp_term.params = params
 
 
 def configure_defaults(task_id,env,agent):
@@ -66,8 +96,10 @@ def build_arguments(task_id,cfg,log_dir,device):
     if cfg.video:raise ValueError('SuperMimic training video is not supported; use scripts/play.py with model_<iteration>.pt')
     if cfg.motion_file:raise ValueError('--motion-file is not used by the SuperMimic backend; configure the task motion loader instead')
     if cfg.agent.logger!='tensorboard':raise ValueError('SuperMimic compatibility entry currently supports --agent.logger=tensorboard')
-    if tuple(cfg.agent.actor.hidden_dims)!=(512,256,128) or tuple(cfg.agent.critic.hidden_dims)!=(512,256,128):
-        raise ValueError('Policy export compatibility requires the existing 512/256/128 policy architecture')
+    if not cfg.agent.actor.hidden_dims or min(cfg.agent.actor.hidden_dims) < 1:
+        raise ValueError('Actor hidden_dims must be non-empty positive integers')
+    if tuple(cfg.agent.critic.hidden_dims)!=(512,256,128):
+        raise ValueError('Unused rsl_rl critic placeholder hidden_dims should remain 512/256/128')
     if cfg.agent.clip_actions is not None:
         raise ValueError('SuperMimic preserves the existing unclipped executed-action contract; clip_actions must be None')
     if cfg.agent.num_steps_per_env<1:raise ValueError('--agent.num-steps-per-env must be positive')
@@ -82,11 +114,25 @@ def build_arguments(task_id,cfg,log_dir,device):
     for key,value in actual.items():
         if key=='algorithm':
             changed.extend('algorithm.'+k for k,v in value.items() if k not in algorithm_allowed and v!=expected[key][k])
+        elif key=='actor':
+            changed.extend('actor.'+k for k,v in value.items() if k != 'hidden_dims' and v!=expected[key][k])
         elif key not in allowed and value!=expected[key]:changed.append(key)
     if changed:raise ValueError('Unsupported SuperMimic agent overrides: '+', '.join(changed))
     agent,sm=cfg.agent,cfg.supermimic
     if sm.evaluate and task_id not in ('Unitree-G1-AMP-Flat', 'EngineAI-T800-AMP-Flat'):
         raise ValueError('Fixed recovery evaluation supports AMP Flat only; use scripts/play.py for other tasks')
+    resume_path = None
+    if agent.resume:
+        resume_path = get_checkpoint_path(Path(log_dir).parent, agent.load_run, agent.load_checkpoint)
+    if sm.encoder_bias_obs is not None:
+        eff_bias_obs = bool(sm.encoder_bias_obs)
+    elif resume_path is not None and resume_path.is_file():
+        saved_cfg = torch.load(resume_path, map_location='cpu', weights_only=False).get('config', {})
+        eff_bias_obs = bool(saved_cfg.get('encoder_bias_obs', False))
+    else:
+        eff_bias_obs = True
+    apply_encoder_bias_obs_cfg(cfg.env, eff_bias_obs)
+
     args=['--task',task_id,'--output',str(log_dir),'--updates',str(agent.max_iterations),'--device',device,
           '--checkpoint-every',str(agent.save_interval),'--logger','tensorboard','--checkpoint-prefix','model',
           '--log-every',str(sm.log_every),
@@ -97,14 +143,36 @@ def build_arguments(task_id,cfg,log_dir,device):
             'utd':sm.utd if agent.num_steps_per_env==reference.num_steps_per_env else 1./agent.num_steps_per_env,'critic_epochs':agent.algorithm.num_learning_epochs,
             'critic_minibatches':agent.algorithm.num_mini_batches,'gamma':agent.algorithm.gamma,
             'gae_lambda':agent.algorithm.lam}
-    values.update({k:v for k,v in asdict(sm).items() if k in ('batch_size','wm_batch_size','buffer_steps','warmup_steps','horizon','wm_batches','wm_pretrain_updates','wm_width','exploration_initial','exploration_final','exploration_decay_updates','wm_microbatch','actor_microbatch','lr_decay_updates','discriminator_lr','precision')})
+    values.update({k:v for k,v in asdict(sm).items() if k in ('wm_batch_size','buffer_steps','warmup_steps','horizon','wm_batches','wm_pretrain_updates','wm_width','exploration_initial','wm_microbatch','lr_decay_updates','discriminator_lr','compile_mode')})
+    for opt_key in ('batch_size', 'actor_microbatch', 'exploration_final', 'exploration_decay_updates',
+                    'holdout_fraction', 'critic_value_clamp', 'actor_hidden_dims'):
+        opt_val = getattr(sm, opt_key)
+        if opt_val is not None:
+            values[opt_key] = opt_val
+    if sm.actor_hidden_dims is None and tuple(cfg.agent.actor.hidden_dims) != (512, 256, 128):
+        values['actor_hidden_dims'] = ','.join(str(int(h)) for h in cfg.agent.actor.hidden_dims)
+    for key in ('precision', 'dynamics_mode', 'wm_loss_mode', 'optimizer', 'context_mode', 'reset_sampling'):
+        val = getattr(sm, key)
+        if val != 'auto':
+            values[key] = val
     for key,value in values.items():args.extend(['--'+key.replace('_','-'),str(value)])
+    if sm.scale_actions is not None:
+        args.append('--scale-actions' if sm.scale_actions else '--no-scale-actions')
+    if sm.encoder_bias_obs is not None:
+        args.append('--encoder-bias-obs' if sm.encoder_bias_obs else '--no-encoder-bias-obs')
+    if sm.actor_layer_norm is not None:
+        args.append('--actor-layer-norm' if sm.actor_layer_norm else '--no-actor-layer-norm')
+    if sm.critic_layer_norm is not None:
+        args.append('--critic-layer-norm' if sm.critic_layer_norm else '--no-critic-layer-norm')
+    args.append('--cuda-graphs' if sm.cuda_graphs else '--no-cuda-graphs')
+    args.append('--activation-checkpointing' if sm.activation_checkpointing else '--no-activation-checkpointing')
+    args.append('--async-checkpoint' if sm.async_checkpoint else '--no-async-checkpoint')
+    args.append('--slim-replay' if sm.slim_replay else '--no-slim-replay')
     args.append('--compile' if sm.compile else '--no-compile')
     if sm.evaluate:args.append('--evaluate')
     if sm.bootstrap_only:args.append('--bootstrap-only')
-    if agent.resume:
-        path=get_checkpoint_path(Path(log_dir).parent,agent.load_run,agent.load_checkpoint)
-        args.extend(['--resume',str(path)])
+    if resume_path is not None:
+        args.extend(['--resume',str(resume_path)])
     return args
 
 

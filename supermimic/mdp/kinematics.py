@@ -1,7 +1,7 @@
 """Differentiable FK from the compiled target model (free root + hinge joints)."""
 import mujoco
 import torch
-from mjlab.utils.lab_api.math import quat_apply, quat_mul
+from supermimic.core.rotations import quat_apply, quat_mul
 
 
 class RobotKinematics:

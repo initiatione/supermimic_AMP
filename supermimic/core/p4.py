@@ -1,6 +1,7 @@
-"""AMP/recovery rollout inputs and real-state sampling."""
+"""AMP/recovery rollout inputs and zero-sync real-state sampling."""
 import torch
 from .imagination import critic_input
+from .replay import _sample_mask_2d
 
 TASK_KEYS=['command','heading_target','command_time_left','is_heading_env','is_standing_env',
            'recovery_enabled','recovery_counter','episode_step']
@@ -18,19 +19,25 @@ def value_input(wm,state,previous,context,command,task,heads):
 def sample_starts(replay,ids,heads,batch=128,horizon=8):
     # Imagination needs one real initial state, not H future surviving transitions.
     # Requiring a surviving real window silently excludes pre-fall states.
-    ages,envs=replay.valid_starts(1,ids); rows=replay.rows(ages)
-    good=replay.storage['task/command_time_left'][rows,envs]>horizon*heads.dt
-    ages,envs=ages[good],envs[good]; rows=replay.rows(ages)
-    # Guarantee recovery data actually participates, without sampling held-out envs.
-    recovery=replay.storage['task/recovery_enabled'][rows,envs]
-    picks=[]
-    for mask,count in ((recovery,int(.4*batch)),(~recovery,batch-int(.4*batch))):
-        candidates=mask.nonzero().flatten()
-        if len(candidates) and count:
-            picks.append(candidates[torch.randint(len(candidates),(count,),device=replay.device)])
-    if not picks:
+    valid_1, envs_t = replay._valid_mask(1, ids)
+    rows = replay.rows(torch.arange(replay.size, device=replay.device))
+    cmd_left = replay.storage['task/command_time_left'][rows[:, None], envs_t[None, :]]
+    good = valid_1 & (cmd_left > horizon * heads.dt)
+    if not good.is_cuda and not bool(good.any()):
         raise ValueError('No imagination starts before command resampling; collect more data')
-    chosen=torch.cat(picks)
-    if len(chosen)<batch:
-        chosen=chosen[torch.randint(len(chosen),(batch,),device=replay.device)]
-    return replay.gather(ages[chosen],envs[chosen],1,START_KEYS)
+    # Guarantee recovery data actually participates, without sampling held-out envs or host sync.
+    rec = replay.storage['task/recovery_enabled'][rows[:, None], envs_t[None, :]].bool()
+    eff_rec = torch.where((good & rec).any(), good & rec, good)
+    eff_norm = torch.where((good & ~rec).any(), good & ~rec, good)
+    n_rec = int(0.4 * batch)
+    n_norm = batch - n_rec
+    age_parts, col_parts = [], []
+    for mask, count in ((eff_rec, n_rec), (eff_norm, n_norm)):
+        if count <= 0:
+            continue
+        ages_p, cols_p = _sample_mask_2d(mask, count)
+        age_parts.append(ages_p)
+        col_parts.append(cols_p)
+    chosen_ages = age_parts[0] if len(age_parts) == 1 else torch.cat(age_parts, dim=0)
+    chosen_cols = col_parts[0] if len(col_parts) == 1 else torch.cat(col_parts, dim=0)
+    return replay.gather(chosen_ages, envs_t[chosen_cols], 1, START_KEYS)

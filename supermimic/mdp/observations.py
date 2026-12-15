@@ -4,7 +4,7 @@ Terminal commands remain those of the ending transition (before command resampli
 Noise is sampled with restored RNG state so instrumentation cannot affect live policy.
 """
 import torch
-from mjlab.utils.lab_api.math import quat_apply_inverse
+from supermimic.core.rotations import quat_apply_inverse
 from mjlab.utils.noise.noise_cfg import NoiseCfg
 
 

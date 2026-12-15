@@ -19,6 +19,18 @@ class Simulator:
             raise ValueError('Unsupported deployment schema')
         with (policy.parent / metadata['scene']).open('rb') as scene_file:
             spec = mujoco.MjSpec.from_zip(scene_file)
+        if not spec.worldbody.lights:
+            spec.worldbody.add_light(type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL,
+                                     pos=[0, 0, 4], dir=[0.2, 0.2, -1], castshadow=True)
+        floor_geom = next((g for g in spec.worldbody.geoms if g.name == 'floor'), None)
+        if floor_geom is not None and not floor_geom.material:
+            spec.add_texture(name='ground_checker', type=mujoco.mjtTexture.mjTEXTURE_2D,
+                             builtin=mujoco.mjtBuiltin.mjBUILTIN_CHECKER,
+                             rgb1=[0.28, 0.33, 0.38], rgb2=[0.18, 0.22, 0.26], width=512, height=512)
+            spec.add_material(name='ground_mat', textures=['', 'ground_checker'],
+                              texrepeat=[1, 1], texuniform=True, reflectance=0.1)
+            floor_geom.material = 'ground_mat'
+            floor_geom.rgba = [1.0, 1.0, 1.0, 1.0]
         self.model = spec.compile()
         for name, value in metadata['physics_options'].items():
             setattr(self.model.opt, name, value)
@@ -39,13 +51,17 @@ class Simulator:
         options.intra_op_num_threads = 1
         self.session = ort.InferenceSession(str(policy), sess_options=options,
                                            providers=['CPUExecutionProvider'])
-        if self.session.get_inputs()[0].shape != [1, 384] or self.session.get_outputs()[0].shape != [1, 29]:
-            raise ValueError('Expected ONNX observation [1,384] -> action [1,29]')
+        in_shape = self.session.get_inputs()[0].shape
+        out_shape = self.session.get_outputs()[0].shape
+        self.obs_dim = int(in_shape[1])
+        self.action_dim = int(out_shape[1])
+        if self.obs_dim != 4 * (9 + 3 * len(self.names)) or self.action_dim != len(self.names):
+            raise ValueError(f'Unexpected ONNX shape {in_shape} -> {out_shape} for {len(self.names)} joints')
         self.command = np.asarray(command, dtype=np.float32)
-        self.previous_action = np.zeros(29, dtype=np.float32)
+        self.previous_action = np.zeros(self.action_dim, dtype=np.float32)
         self.history = None
-        self.pelvis = self.model.body('pelvis').id
-        self.torso = self.model.body('torso_link').id
+        self.pelvis = self.model.body(metadata.get('pelvis_body', 'pelvis')).id
+        self.torso = self.model.body(metadata.get('torso_body', 'torso_link')).id
         mujoco.mj_forward(self.model, self.data)
 
     def observation(self):
@@ -58,21 +74,24 @@ class Simulator:
             self.history = np.repeat(frame[None], 4, axis=0)
         else:
             self.history = np.concatenate((self.history[1:], frame[None]), axis=0)
-        return self.history.reshape(1, 384)
+        return self.history.reshape(1, self.obs_dim)
 
     def control(self, action):
-        """Match UnitreeActuator.compute, including implicit position actuation."""
+        """Match UnitreeActuator / BuiltinPositionActuator compute."""
         q, dq = self.data.qpos[self.qadr], self.data.qvel[self.vadr]
         target = self.default_q + self.scale * action
         for k, a in enumerate(self.motor_cfg):
             effort = a.stiffness * (target[k] - q[k]) - a.damping * dq[k]
-            limit = a.Y1 if dq[k] * effort > 0 else (a.Y1 if a.Y2 is None else a.Y2)
-            if a.effort_limit is not None:
-                limit = min(limit, a.effort_limit)
-            if abs(dq[k]) >= a.X1:
-                limit *= max(0., 1 - (abs(dq[k]) - a.X1) / max(a.X2 - a.X1, 1e-6))
-            effort = np.clip(effort, -limit, limit)
-            effort -= a.Fs * np.tanh(dq[k] / a.Va) + a.Fd * dq[k]
+            if a.Y1 is not None:
+                limit = a.Y1 if dq[k] * effort > 0 else (a.Y1 if a.Y2 is None else a.Y2)
+                if a.effort_limit is not None:
+                    limit = min(limit, a.effort_limit)
+                if abs(dq[k]) >= a.X1:
+                    limit *= max(0., 1 - (abs(dq[k]) - a.X1) / max(a.X2 - a.X1, 1e-6))
+                effort = np.clip(effort, -limit, limit)
+                effort -= a.Fs * np.tanh(dq[k] / a.Va) + a.Fd * dq[k]
+            elif a.effort_limit is not None:
+                effort = np.clip(effort, -a.effort_limit, a.effort_limit)
             self.data.ctrl[self.actuator_ids[k]] = q[k] + (effort + a.damping * dq[k]) / max(a.stiffness, 1e-6)
 
     def step(self):
@@ -93,7 +112,7 @@ class Simulator:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('task', choices=['Unitree-G1-AMP-Flat'])
+    parser.add_argument('task', choices=['Unitree-G1-AMP-Flat', 'EngineAI-T800-AMP-Flat'])
     parser.add_argument('--policy', type=Path, required=True, help='ONNX policy with adjacent JSON and scene ZIP')
     parser.add_argument('--viewer', choices=['native', 'none'], default='native')
     parser.add_argument('--duration', type=float, default=60.)
@@ -104,11 +123,27 @@ def main():
         parser.error('--duration must be positive')
     sim = Simulator(args.policy, args.command)
     viewer = None
+    push_requested = [False]
     if args.viewer == 'native':
         from mujoco import viewer as mj_viewer
-        viewer = mj_viewer.launch_passive(sim.model, sim.data)
+
+        def on_key(keycode: int) -> None:
+            ch = chr(keycode).upper() if 0 <= keycode < 128 else ''
+            if ch == 'P':
+                push_requested[0] = True
+            elif ch == '1':
+                sim.command[:] = [0.0, 0.0, 0.0]
+            elif ch == '2':
+                sim.command[:] = [0.8, 0.0, 0.0]
+            elif ch == '3':
+                sim.command[:] = [1.5, 0.0, 0.0]
+
+        viewer = mj_viewer.launch_passive(sim.model, sim.data, key_callback=on_key)
         viewer.cam.distance = 3.
         viewer.cam.elevation = -15
+        print('[sim2sim] Controls: Double-click body + Ctrl+Right-Drag = push/drag force | '
+              'Ctrl+Left-Drag = torque | [P] = strong push | [1/2/3] = cmd 0/0.8/1.5 m/s | Backspace = reset',
+              flush=True)
     start = time.perf_counter()
     heights, errors, peaks = [], [], []
     try:
@@ -116,7 +151,18 @@ def main():
             if viewer is not None and not viewer.is_running():
                 break
             tick = time.perf_counter()
-            action = sim.step()
+            if viewer is not None:
+                with viewer.lock():
+                    if push_requested[0]:
+                        sim.data.qvel[0] += 2.5
+                        sim.data.qvel[1] += 1.5
+                        push_requested[0] = False
+                    sim.data.xfrc_applied[:] = 0.0
+                    mujoco.mjv_applyPerturbPose(sim.model, sim.data, viewer.perturb, 0)
+                    mujoco.mjv_applyPerturbForce(sim.model, sim.data, viewer.perturb)
+                    action = sim.step()
+            else:
+                action = sim.step()
             heights.append(float(sim.data.xpos[sim.pelvis, 2]))
             velocity = np.empty(6)
             mujoco.mj_objectVelocity(sim.model, sim.data, mujoco.mjtObj.mjOBJ_BODY, sim.torso, velocity, 0)

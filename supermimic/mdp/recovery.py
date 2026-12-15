@@ -1,7 +1,7 @@
 """Native delayed termination state machine and differentiable full-task proxy."""
 import math
 import torch
-from mjlab.utils.lab_api.math import quat_apply_inverse, quat_apply, yaw_quat
+from supermimic.core.rotations import quat_apply_inverse, quat_apply, yaw_quat
 from supermimic.core.state import unpack
 from supermimic.mdp.velocity import VelocityHeads
 
@@ -46,7 +46,7 @@ class RecoveryHeads(VelocityHeads):
     def advance(self,state,task):
         s=unpack(state); gravity=torch.zeros_like(s.root_pos); gravity[:,2]=-1
         up=-quat_apply_inverse(s.root_quat_wxyz,gravity)[:,2]
-        bad=(s.root_pos[:,2]<.5)|(up<math.cos(math.radians(70)))
+        bad=(s.root_pos[:,2]<self.min_height)|(up<math.cos(math.radians(70)))
         step=task['episode_step']+1
         timeout=step>=self.max_episode_steps
         counter,terminated,truncated=advance_recovery(bad,timeout,task['recovery_enabled'],task['recovery_counter'],self.maximum)
@@ -74,7 +74,8 @@ class RecoveryHeads(VelocityHeads):
         tracking=linear+torch.exp(-angular_error/3.14**2)
         root_w=quat_apply_inverse(s.root_quat_wxyz,s.root_ang_vel_w)
         root_rotation=torch.exp(-root_w[:,:2].square().sum(-1)/3.14**2)
-        height=torch.exp(-(s.root_pos[:,2]-self.height).square()/.3**2)
+        height_std=0.5 if self.is_t800 else 0.3
+        height=torch.exp(-(s.root_pos[:,2]-self.height).square()/height_std**2)
         acc=(s.joint_vel-old.joint_vel)/self.dt
         foot_vel=[]
         for body,offset in self.feet:
@@ -84,8 +85,19 @@ class RecoveryHeads(VelocityHeads):
         contact=contact_logits[:,:2].sigmoid()
         collision=self.collision_history*contact_logits[:,2].sigmoid()
         active=command[:,:2].norm(dim=-1)+command[:,2].abs()>.1
+        if self.is_t800:
+            # Couple smooth height progress with uprightness and keep tilted recovery
+            # strictly below normal tracking+stability (~1.5-2.5) to prevent inverted high-z farming.
+            gravity=torch.zeros_like(s.root_pos); gravity[:,2]=-1
+            up=-quat_apply_inverse(s.root_quat_wxyz,gravity)[:,2]
+            upright_gate=0.2+0.8*0.5*(up+1.0)
+            deficit=((self.height-s.root_pos[:,2]).clamp_min(0)/self.height).square()
+            height_progress=0.7*(1.0-deficit)+1.1*height
+            root_height=height_progress*upright_gate*delayed
+        else:
+            root_height=3.5*height*delayed
         return {'tracking':torch.where(delayed,torch.zeros_like(tracking),tracking),
-                'root_height':3.5*height*delayed,
+                'root_height':root_height,
                 'body_ang_vel_xy':.5*torch.where(delayed,torch.zeros_like(root_rotation),root_rotation),
                 'termination':-200*termination,
                 'joint_acceleration':-2.5e-7*acc.square().sum(-1),

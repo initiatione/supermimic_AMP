@@ -51,14 +51,19 @@ EFFORT_LIMIT_Q25H = 52.0
 STIFFNESS_Q300H_L = 180.0
 STIFFNESS_Q300H = 100.0
 STIFFNESS_Q200H = 100.0
-STIFFNESS_Q50H = 40.0
-STIFFNESS_Q25H = 50.0
+STIFFNESS_Q50H_ANKLE = 40.0
+STIFFNESS_ARM_PITCH = 60.0
+STIFFNESS_ARM_ROLL_YAW = 50.0
+STIFFNESS_ELBOW_YAW = 50.0
+STIFFNESS_HEAD = 100.0
 
 DAMPING_Q300H_L = 5.0
 DAMPING_Q300H = 3.0
-DAMPING_Q200H = 3.0
-DAMPING_Q50H = 0.3
-DAMPING_Q25H = 0.3
+DAMPING_HIP_YAW = 3.0
+DAMPING_TORSO_YAW = 5.0
+DAMPING_Q50H = 1.6
+DAMPING_Q25H = 1.0
+DAMPING_HEAD = 1.0
 
 T800_ACTUATOR_Q300H_L = BuiltinPositionActuatorCfg(
   target_names_expr=(".*_HIP_PITCH.*", ".*_KNEE_PITCH.*"),
@@ -76,39 +81,58 @@ T800_ACTUATOR_Q300H = BuiltinPositionActuatorCfg(
   armature=ARMATURE_Q300H,
   frictionloss=0.1,
 )
-T800_ACTUATOR_Q200H = BuiltinPositionActuatorCfg(
-  target_names_expr=(".*_HIP_YAW.*", "J12_TORSO_YAW"),
+T800_ACTUATOR_HIP_YAW = BuiltinPositionActuatorCfg(
+  target_names_expr=(".*_HIP_YAW.*",),
   stiffness=STIFFNESS_Q200H,
-  damping=DAMPING_Q200H,
+  damping=DAMPING_HIP_YAW,
+  effort_limit=EFFORT_LIMIT_Q200H,
+  armature=ARMATURE_Q200H,
+  frictionloss=0.05,
+)
+T800_ACTUATOR_TORSO = BuiltinPositionActuatorCfg(
+  target_names_expr=("J12_TORSO_YAW",),
+  stiffness=STIFFNESS_Q200H,
+  damping=DAMPING_TORSO_YAW,
   effort_limit=EFFORT_LIMIT_Q200H,
   armature=ARMATURE_Q200H,
   frictionloss=0.05,
 )
 T800_ACTUATOR_ANKLE = BuiltinPositionActuatorCfg(
   target_names_expr=(".*_ANKLE_PITCH.*", ".*_ANKLE_ROLL.*"),
-  stiffness=STIFFNESS_Q50H,
+  stiffness=STIFFNESS_Q50H_ANKLE,
   damping=DAMPING_Q50H,
   effort_limit=EFFORT_LIMIT_Q50H,
   armature=ARMATURE_Q50H,
   frictionloss=0.12,
 )
-T800_ACTUATOR_ARM_Q50H = BuiltinPositionActuatorCfg(
-  target_names_expr=(
-    ".*_SHOULDER_PITCH.*",
-    ".*_SHOULDER_ROLL.*",
-    ".*_SHOULDER_YAW.*",
-    ".*_ELBOW_PITCH.*",
-  ),
-  stiffness=STIFFNESS_Q50H,
+T800_ACTUATOR_ARM_PITCH = BuiltinPositionActuatorCfg(
+  target_names_expr=(".*_SHOULDER_PITCH.*", ".*_ELBOW_PITCH.*"),
+  stiffness=STIFFNESS_ARM_PITCH,
   damping=DAMPING_Q50H,
   effort_limit=EFFORT_LIMIT_Q50H,
   armature=ARMATURE_Q50H,
   frictionloss=0.08,
 )
-T800_ACTUATOR_Q25H = BuiltinPositionActuatorCfg(
-  target_names_expr=(".*_ELBOW_YAW.*", ".*_HEAD_PITCH", ".*_HEAD_YAW"),
-  stiffness=STIFFNESS_Q25H,
+T800_ACTUATOR_ARM_ROLL_YAW = BuiltinPositionActuatorCfg(
+  target_names_expr=(".*_SHOULDER_ROLL.*", ".*_SHOULDER_YAW.*"),
+  stiffness=STIFFNESS_ARM_ROLL_YAW,
+  damping=DAMPING_Q50H,
+  effort_limit=EFFORT_LIMIT_Q50H,
+  armature=ARMATURE_Q50H,
+  frictionloss=0.08,
+)
+T800_ACTUATOR_ELBOW_YAW = BuiltinPositionActuatorCfg(
+  target_names_expr=(".*_ELBOW_YAW.*",),
+  stiffness=STIFFNESS_ELBOW_YAW,
   damping=DAMPING_Q25H,
+  effort_limit=EFFORT_LIMIT_Q25H,
+  armature=ARMATURE_Q25H,
+  frictionloss=0.05,
+)
+T800_ACTUATOR_HEAD = BuiltinPositionActuatorCfg(
+  target_names_expr=(".*_HEAD_PITCH", ".*_HEAD_YAW"),
+  stiffness=STIFFNESS_HEAD,
+  damping=DAMPING_HEAD,
   effort_limit=EFFORT_LIMIT_Q25H,
   armature=ARMATURE_Q25H,
   frictionloss=0.05,
@@ -182,10 +206,13 @@ T800_ARTICULATION = EntityArticulationInfoCfg(
   actuators=(
     T800_ACTUATOR_Q300H_L,
     T800_ACTUATOR_Q300H,
-    T800_ACTUATOR_Q200H,
+    T800_ACTUATOR_HIP_YAW,
+    T800_ACTUATOR_TORSO,
     T800_ACTUATOR_ANKLE,
-    T800_ACTUATOR_ARM_Q50H,
-    T800_ACTUATOR_Q25H,
+    T800_ACTUATOR_ARM_PITCH,
+    T800_ACTUATOR_ARM_ROLL_YAW,
+    T800_ACTUATOR_ELBOW_YAW,
+    T800_ACTUATOR_HEAD,
   ),
   soft_joint_pos_limit_factor=0.9,
 )
@@ -201,12 +228,21 @@ def get_t800_robot_cfg() -> EntityCfg:
   )
 
 
-T800_ACTION_SCALE: dict[str, float] = {}
-for a in T800_ARTICULATION.actuators:
-  assert isinstance(a, BuiltinPositionActuatorCfg)
-  e = a.effort_limit
-  s = a.stiffness
-  names = a.target_names_expr
-  assert e is not None
-  for n in names:
-    T800_ACTION_SCALE[n] = 0.25 * e / s
+# Leg action scales follow EngineAI T800 locomotion defaults, upper-body scales
+# are widened for 85 kg fall-recovery push-ups, and head joints remain locked.
+T800_ACTION_SCALE: dict[str, float] = {
+  ".*_HIP_PITCH.*": 0.5,
+  ".*_HIP_ROLL.*": 0.2,
+  ".*_HIP_YAW.*": 0.2,
+  ".*_KNEE_PITCH.*": 0.5,
+  ".*_ANKLE_PITCH.*": 0.5,
+  ".*_ANKLE_ROLL.*": 0.2,
+  "J12_TORSO_YAW": 0.25,
+  ".*_SHOULDER_PITCH.*": 0.5,
+  ".*_SHOULDER_ROLL.*": 0.5,
+  ".*_SHOULDER_YAW.*": 0.25,
+  ".*_ELBOW_PITCH.*": 0.5,
+  ".*_ELBOW_YAW.*": 0.25,
+  ".*_HEAD_PITCH": 0.0,
+  ".*_HEAD_YAW": 0.0,
+}

@@ -13,6 +13,7 @@ import onnx
 import onnxruntime as ort
 from mjlab.entity import Entity
 from src.tasks.amp_loco.config.g1.env_cfgs import g1_amp_flat_env_cfg
+from src.tasks.amp_loco.config.t800.env_cfgs import t800_amp_flat_env_cfg
 from supermimic.core.policy import load_policy
 
 
@@ -29,7 +30,7 @@ class Policy(torch.nn.Module):
 def export(checkpoint, output):
     saved = torch.load(checkpoint, map_location='cpu', weights_only=False)
     task = saved.get('config', {}).get('task_id', 'Unitree-G1-AMP-Flat')
-    if task != 'Unitree-G1-AMP-Flat':
+    if task not in ('Unitree-G1-AMP-Flat', 'EngineAI-T800-AMP-Flat'):
         raise ValueError('The portable sim2sim bundle supports AMP Flat only; '
                          'use scripts/play.py with the checkpoint task for velocity/rough policies')
     del saved
@@ -38,8 +39,10 @@ def export(checkpoint, output):
     torch.set_num_threads(1)
     actor, normalizer = load_policy(checkpoint, 'cpu')
     policy = Policy(actor.actor, normalizer).eval()
+    obs_dim = int(actor.actor[0].in_features)
+    action_dim = int(actor.actor[-1].out_features)
     path = output / 'policy.onnx'
-    torch.onnx.export(policy, torch.zeros(1, 384), str(path), input_names=['observation'],
+    torch.onnx.export(policy, torch.zeros(1, obs_dim), str(path), input_names=['observation'],
                       output_names=['action'], opset_version=17, dynamo=False)
     onnx.checker.check_model(str(path))
     session = ort.InferenceSession(str(path), providers=['CPUExecutionProvider'])
@@ -47,12 +50,14 @@ def export(checkpoint, output):
     max_error = 0.
     with torch.inference_mode():
         for _ in range(100):
-            obs = torch.randn(1, 384, generator=generator)
+            obs = torch.randn(1, obs_dim, generator=generator)
             expected = policy(obs).numpy()
             actual = session.run(['action'], {'observation': obs.numpy()})[0]
             np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-4)
             max_error = max(max_error, float(np.max(np.abs(actual - expected))))
-    cfg = g1_amp_flat_env_cfg()
+    cfg = t800_amp_flat_env_cfg() if task == 'EngineAI-T800-AMP-Flat' else g1_amp_flat_env_cfg()
+    pelvis_body = 'LINK_BASE' if task == 'EngineAI-T800-AMP-Flat' else 'pelvis'
+    torso_body = 'LINK_WAIST_YAW' if task == 'EngineAI-T800-AMP-Flat' else 'torso_link'
     robot_cfg = cfg.scene.entities['robot']
     robot = Entity(robot_cfg)
     spec = robot.spec
@@ -73,11 +78,13 @@ def export(checkpoint, output):
                     'ccd_iterations', 'impratio', 'tolerance', 'ls_tolerance', 'noslip_iterations',
                     'noslip_tolerance', 'disableflags', 'enableflags']
     options = {name: getattr(model.opt, name) for name in option_names}
-    metadata = dict(schema_version=1, scene='scene.zip', joint_names=names,
+    metadata = dict(schema_version=1, task_id=task, obs_dim=obs_dim, action_dim=action_dim,
+                    pelvis_body=pelvis_body, torso_body=torso_body,
+                    scene='scene.zip', joint_names=names,
                     default_q=data.qpos[model.jnt_qposadr[joints]].tolist(),
                     action_scale=[next(v for p, v in cfg.actions['joint_pos'].scale.items()
                                        if re.fullmatch(p, n)) for n in names],
-                    motors=[{f: getattr(a, f) for f in fields} for a in motors],
+                    motors=[{f: getattr(a, f, None) for f in fields} for a in motors],
                     decimation=cfg.decimation, physics_options=options,
                     source_checkpoint=str(Path(checkpoint).resolve()), normalization_in_onnx=True,
                     onnx_max_abs_error=max_error, mujoco_version=mujoco.__version__)
