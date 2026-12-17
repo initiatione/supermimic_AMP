@@ -18,10 +18,3 @@ from .t800.t800_constants import (
 from .t800.t800_constants import (
   get_t800_robot_cfg as get_t800_robot_cfg,
 )
-
-from .t800_pro.t800_pro_constants import (
-  T800_PRO_ACTION_SCALE as T800_PRO_ACTION_SCALE,
-)
-from .t800_pro.t800_pro_constants import (
-  get_t800_pro_robot_cfg as get_t800_pro_robot_cfg,
-)

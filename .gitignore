@@ -34,6 +34,9 @@ Thumbs.db
 # Project local outputs and datasets
 video/*.mp4
 logs/
+MUJOCO_LOG.TXT
+runs/
+deploy/t800_*/
 motion_data_npz/
 motion_data_csv/lafan1
 rsl_rl_lib.egg-info/

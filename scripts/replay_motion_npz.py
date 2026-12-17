@@ -10,15 +10,12 @@ import mujoco
 import numpy as np
 
 from src.assets.robots.t800.t800_constants import get_spec as get_t800_spec
-from src.assets.robots.t800_pro.t800_pro_constants import get_spec as get_t800_pro_spec
 from src.assets.robots.unitree_g1.g1_constants import get_spec as get_g1_spec
 
 
 def build_model(robot: str) -> mujoco.MjModel:
     if robot == "t800":
         spec = get_t800_spec()
-    elif robot == "t800_pro":
-        spec = get_t800_pro_spec()
     else:
         spec = get_g1_spec()
     world = spec.worldbody
@@ -54,7 +51,7 @@ def verify_fk(model: mujoco.MjModel, data: mujoco.MjData, z: dict[str, np.ndarra
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("npz", type=Path, help="Path to motion .npz file")
-    ap.add_argument("--robot", choices=["t800", "t800_pro", "g1"], default="t800")
+    ap.add_argument("--robot", choices=["t800", "g1"], default="t800")
     ap.add_argument("--speed", type=float, default=1.0, help="Playback speed multiplier")
     ap.add_argument("--check-only", action="store_true", help="Verify FK match without opening GUI")
     args = ap.parse_args()
