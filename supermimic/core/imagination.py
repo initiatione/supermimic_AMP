@@ -95,7 +95,7 @@ def update_critic(critic, optimizer, rollout, epochs=2, minibatches=4, return_te
         values = critic(x)
         targets = gae_targets(rollout['rewards'].detach(), rollout['continuations'].detach(), values, gamma=gamma, lam=lam)
         if v_max is not None:
-            targets = targets.clamp(max=v_max)
+            targets = targets.clamp(min=-v_max, max=v_max)
         if return_metrics:
             residual = (values[:-1] - targets).square()
             alive = torch.cat((torch.ones_like(rollout['continuations'][:1]),

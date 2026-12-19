@@ -1,6 +1,7 @@
 """EngineAI T800 (25-DoF) AMP Locomotion environment configurations."""
 
 import os
+from dataclasses import replace
 
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs import mdp as envs_mdp
@@ -32,6 +33,7 @@ def t800_amp_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     if sensor.name == "terrain_scan":
       assert isinstance(sensor, RayCastSensorCfg)
       sensor.frame.name = "LINK_BASE"
+      sensor.include_geom_groups = (0,)
 
   site_names = ("left_foot", "right_foot")
   geom_names = tuple(
@@ -84,7 +86,8 @@ def t800_amp_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     self_collision_cfg,
   )
 
-  if cfg.scene.terrain is not None and cfg.scene.terrain.terrain_generator is not None:
+  if cfg.scene.terrain is not None:
+    cfg.scene.terrain.terrain_generator = replace(mdp.T800_ROUGH_TERRAINS_CFG)
     cfg.scene.terrain.terrain_generator.curriculum = True
 
   joint_pos_action = cfg.actions["joint_pos"]
@@ -115,9 +118,13 @@ def t800_amp_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   cfg.events["init_motion_loader"].params["motion_dir"] = _motion_dir
   cfg.events["init_motion_loader"].params["recovery_dir"] = _recovery_dir
   cfg.events["reset_from_motion"].params["motion_dir"] = _motion_dir
+  cfg.events["reset_from_motion"].params["terrain_xy_range"] = 1.5
+  cfg.events["reset_from_motion"].params["recovery_clearance"] = 0.03
 
   cfg.rewards["track_anchor_linear_velocity"].params["anchor_cfg"].body_names = (anchor_name,)
+  cfg.rewards["track_anchor_linear_velocity"].params["std"] = 0.5
   cfg.rewards["track_anchor_angular_velocity"].params["anchor_cfg"].body_names = (anchor_name,)
+  cfg.rewards["track_anchor_angular_velocity"].params["std"] = 0.75
   cfg.rewards["foot_slip"].params["asset_cfg"].site_names = site_names
   cfg.rewards["self_collisions"] = RewardTermCfg(
     func=mdp.self_collision_cost,
@@ -125,7 +132,10 @@ def t800_amp_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     params={"sensor_name": self_collision_cfg.name, "force_threshold": 10.0},
   )
   cfg.rewards["body_ang_vel_xy_l2"].params["body_cfg"].body_names = (root_name,)
-  cfg.rewards["track_root_height"].params["delay_env_rew_ratio"] = 5.0
+  cfg.rewards["track_root_height"].params["std"] = 0.5
+  cfg.rewards["track_root_height"].params["upright_gated"] = True
+  cfg.rewards["track_root_height"].params["delay_env_rew_ratio"] = 1.0
+  cfg.terminations["bad_base_height"].func = mdp.root_height_below_minimum_terrain
   cfg.terminations["bad_base_height"].params["minimum_height"] = 0.62
 
   cfg.observations["critic"].terms["body_pos_b"].params["anchor_cfg"].body_names = (anchor_name,)
@@ -187,6 +197,16 @@ def t800_amp_flat_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   del cfg.observations["critic"].terms["height_scan"]
 
   cfg.curriculum.pop("terrain_levels", None)
+
+  # Keep Flat task signature & reward scales unchanged for existing flat checkpoints.
+  cfg.terminations["bad_base_height"].func = envs_mdp.root_height_below_minimum
+  cfg.events["reset_from_motion"].params.pop("terrain_xy_range", None)
+  cfg.events["reset_from_motion"].params.pop("recovery_clearance", None)
+  cfg.rewards["track_anchor_linear_velocity"].params["std"] = 1.0
+  cfg.rewards["track_anchor_angular_velocity"].params["std"] = 3.14
+  cfg.rewards["track_root_height"].params["std"] = 0.3
+  cfg.rewards["track_root_height"].params.pop("upright_gated", None)
+  cfg.rewards["track_root_height"].params["delay_env_rew_ratio"] = 5.0
 
   if play:
     twist_cmd = cfg.commands["twist"]

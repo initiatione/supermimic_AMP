@@ -26,12 +26,13 @@ class VelocityHeads:
         self._bias_slice = None
         self._bias_scale = None
         self._bias_mean = None
-        # Channel-wise observation noise from the configured task.
+        # Channel-wise observation noise from the configured task (first 6 proprioceptive terms).
         ndof = len(robot.joint_names)
+        self.proprio_dim = 9 + 3 * ndof
         sizes=(3,3,3,ndof,ndof,ndof)
         lower=[];upper=[]
         enabled=env.cfg.observations['actor'].enable_corruption
-        for term,size in zip(terms,sizes,strict=True):
+        for term,size in zip(terms[:6],sizes,strict=True):
             noise=term.noise if enabled else None
             lower.extend([0. if noise is None else noise.n_min]*size)
             upper.extend([0. if noise is None else noise.n_max]*size)
@@ -86,8 +87,9 @@ class VelocityHeads:
                   (state.joint_pos - self.limits[:, 1]).clamp_min(0)).sum(-1)
         return self.dt * (linear + yaw - 0.01 * smooth - 10 * limits)
 
-    def continuation(self, packed):
+    def continuation(self, packed, rel_height=None):
         state = unpack(packed)
         gravity = torch.zeros_like(state.root_pos); gravity[:, 2] = -1
         up = -quat_apply_inverse(state.root_quat_wxyz, gravity)[:, 2]
-        return torch.sigmoid((state.root_pos[:, 2] - self.min_height) / 0.02) * torch.sigmoid((up - math.cos(math.radians(70))) / 0.03)
+        h = state.root_pos[:, 2] if rel_height is None else rel_height
+        return torch.sigmoid((h - self.min_height) / 0.02) * torch.sigmoid((up - math.cos(math.radians(70))) / 0.03)

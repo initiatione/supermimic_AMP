@@ -157,14 +157,30 @@ def track_root_height(
   mask_delay: bool = False,
   delay_env_rew_ratio: float = 1.0,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+  sensor_name: str | None = "terrain_scan",
+  upright_gated: bool = False,
 ) -> torch.Tensor:
-  """Reward for tracking the commanded anchor height."""
+  """Reward for tracking the nominal root height above local terrain."""
+  from src.tasks.amp_loco.mdp.terminations import get_local_terrain_height
+
   asset: Entity = env.scene[asset_cfg.name]
 
   desired_height = asset.data.default_root_state[:, 2]
-  cur_root_height = asset.data.body_link_pos_w[:, 0, 2]
+  terrain_z = get_local_terrain_height(env, sensor_name=sensor_name)
+  cur_root_height = asset.data.body_link_pos_w[:, 0, 2] - terrain_z
   height_error = torch.square(desired_height - cur_root_height)
-  reward = torch.exp(-height_error / std**2)
+  height = torch.exp(-height_error / std**2)
+  if upright_gated:
+    gravity = torch.zeros_like(asset.data.root_link_pos_w)
+    gravity[:, 2] = -1.0
+    up = -quat_apply_inverse(asset.data.root_link_quat_w, gravity)[:, 2]
+    upright_gate = 0.2 + 0.8 * 0.5 * (up + 1.0)
+    deficit = torch.square(
+      torch.clamp_min(desired_height - cur_root_height, 0.0) / desired_height
+    )
+    reward = (0.7 * (1.0 - deficit) + 1.1 * height) * upright_gate
+  else:
+    reward = height
   return _apply_delay_env_reward_mask_only(env, reward, mask_delay, delay_env_rew_ratio)
 
 def feet_slip(

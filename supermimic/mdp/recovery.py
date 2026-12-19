@@ -33,6 +33,11 @@ class RecoveryHeads(VelocityHeads):
             sid=int(robot.indexing.site_ids[list(robot.site_names).index(name)])
             self.feet.append((local[int(model.site_bodyid[sid])],torch.tensor(model.site_pos[sid].copy(),device=env.device,dtype=torch.float32)))
         self.collision_history=4
+        rm = getattr(env, 'reward_manager', None)
+        lin_cfg = rm.get_term_cfg('track_anchor_linear_velocity') if rm is not None and 'track_anchor_linear_velocity' in rm.active_terms else None
+        ang_cfg = rm.get_term_cfg('track_anchor_angular_velocity') if rm is not None and 'track_anchor_angular_velocity' in rm.active_terms else None
+        self.lin_vel_std = float(lin_cfg.params.get('std', 1.0)) if lin_cfg is not None else 1.0
+        self.ang_vel_std = float(ang_cfg.params.get('std', 3.14)) if ang_cfg is not None else 3.14
 
     def command(self,state,task):
         q=unpack(state).root_quat_wxyz
@@ -43,17 +48,18 @@ class RecoveryHeads(VelocityHeads):
         cmd=torch.cat((task['command'][:,:2],torch.where(task['is_heading_env'],yaw,task['command'][:,2])[:,None]),-1)
         return torch.where(task['is_standing_env'][:,None],torch.zeros_like(cmd),cmd)
 
-    def advance(self,state,task):
+    def advance(self,state,task,rel_height=None):
         s=unpack(state); gravity=torch.zeros_like(s.root_pos); gravity[:,2]=-1
         up=-quat_apply_inverse(s.root_quat_wxyz,gravity)[:,2]
-        bad=(s.root_pos[:,2]<self.min_height)|(up<math.cos(math.radians(70)))
+        h=s.root_pos[:,2] if rel_height is None else rel_height
+        bad=(h<self.min_height)|(up<math.cos(math.radians(70)))
         step=task['episode_step']+1
         timeout=step>=self.max_episode_steps
         counter,terminated,truncated=advance_recovery(bad,timeout,task['recovery_enabled'],task['recovery_counter'],self.maximum)
         next_task={**task,'episode_step':step,'recovery_counter':counter,
                    'command_time_left':task['command_time_left']-self.dt}
         delayed=task['recovery_enabled'] & (counter>0)
-        soft_alive=self.continuation(state)
+        soft_alive=self.continuation(state,rel_height=rel_height)
         # Delay permits fallen recovery; at the deadline use smooth physical survival.
         permitted=task['recovery_enabled'] & (task['recovery_counter']+1<self.maximum)
         continuation=torch.where(permitted,torch.ones_like(soft_alive),soft_alive)
@@ -61,21 +67,22 @@ class RecoveryHeads(VelocityHeads):
         return next_task, delayed, terminated, truncated, continuation
 
     def reward_terms(self,state,next_state,action,previous,command,delayed,termination,contact_logits,
-                     kinematics):
+                     kinematics,rel_height=None):
         s=unpack(next_state); old=unpack(state)
         _,rotations,velocities,angular=kinematics
         smooth=(action-previous).square().sum(-1)
         limits=((self.limits[:,0]-s.joint_pos).clamp_min(0)+(s.joint_pos-self.limits[:,1]).clamp_min(0)).sum(-1)
         local=quat_apply_inverse(yaw_quat(rotations[:,self.torso]),velocities[:,self.torso])
         target=torch.cat((command[:,:2],torch.zeros_like(command[:,:1])),-1)
-        linear=torch.exp(-(local-target).square().sum(-1))
+        linear=torch.exp(-(local-target).square().sum(-1)/(self.lin_vel_std**2))
         body_w=quat_apply_inverse(rotations[:,self.torso],angular[:,self.torso])
         angular_error=(angular[:,self.torso,2]-command[:,2]).square()+body_w[:,:2].square().sum(-1)
-        tracking=linear+torch.exp(-angular_error/3.14**2)
+        tracking=linear+torch.exp(-angular_error/(self.ang_vel_std**2))
         root_w=quat_apply_inverse(s.root_quat_wxyz,s.root_ang_vel_w)
         root_rotation=torch.exp(-root_w[:,:2].square().sum(-1)/3.14**2)
+        h=s.root_pos[:,2] if rel_height is None else rel_height
         height_std=0.5 if self.is_t800 else 0.3
-        height=torch.exp(-(s.root_pos[:,2]-self.height).square()/height_std**2)
+        height=torch.exp(-(h-self.height).square()/height_std**2)
         acc=(s.joint_vel-old.joint_vel)/self.dt
         foot_vel=[]
         for body,offset in self.feet:
@@ -91,7 +98,7 @@ class RecoveryHeads(VelocityHeads):
             gravity=torch.zeros_like(s.root_pos); gravity[:,2]=-1
             up=-quat_apply_inverse(s.root_quat_wxyz,gravity)[:,2]
             upright_gate=0.2+0.8*0.5*(up+1.0)
-            deficit=((self.height-s.root_pos[:,2]).clamp_min(0)/self.height).square()
+            deficit=((self.height-h).clamp_min(0)/self.height).square()
             height_progress=0.7*(1.0-deficit)+1.1*height
             root_height=height_progress*upright_gate*delayed
         else:

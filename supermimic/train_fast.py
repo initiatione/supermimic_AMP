@@ -239,10 +239,29 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
               f'Compile={a.compile} ({a.compile_mode}), ActCkpt={a.activation_checkpointing}, CUDA_graphs={a.cuda_graphs}, AsyncCkpt={a.async_checkpoint}',flush=True)
         critic=ValueModel(wm.input_mean.numel()+(0 if learned_task else 11),normalize=True,layer_norm=a.critic_layer_norm).to(a.device)
         engine_class=TaskImagination if learned_task else FastP4
+        engine_extra={}
+        if learned_task and use_amp and 'terrain_scan' in env.scene.sensors:
+            analytic_heads=RecoveryHeads(env)
+            analytic_heads.bind_context(collector.collector.sim_context,context_mode=a.context_mode)
+            scan_sensor=env.scene['terrain_scan']
+            offsets=getattr(scan_sensor,'_local_offsets',None)
+            if offsets is not None:
+                center_mask=offsets[:,:2].norm(dim=-1)<=0.15
+                center_idx=torch.nonzero(center_mask,as_tuple=False).squeeze(-1)
+                if center_idx.numel()==0:
+                    center_idx=torch.tensor([scan_sensor.num_rays//2],device=a.device,dtype=torch.long)
+            else:
+                center_idx=torch.tensor([scan_sensor.num_rays//2],device=a.device,dtype=torch.long)
+            engine_extra=dict(
+                analytic_heads=analytic_heads,
+                scan_max_distance=float(scan_sensor.cfg.max_distance),
+                scan_center_idx=center_idx.to(a.device),
+            )
+            print(f'[SuperMimic] Hybrid AMP-Rough imagination enabled: analytic proprio/rewards + learned height_scan ({len(center_idx)} center rays)',flush=True)
         engine=engine_class(wm,policy.actor,norm,critic,heads,amp,features,
                             compile=a.compile,precision=a.precision,horizon=a.horizon,gamma=a.gamma,
                             v_max=v_max,compile_mode=a.compile_mode,
-                            activation_checkpointing=a.activation_checkpointing)
+                            activation_checkpointing=a.activation_checkpointing,**engine_extra)
         if learned_task:
             names=env.observation_manager._group_obs_term_names['actor']
             sizes=env.observation_manager._group_obs_term_dim['actor']

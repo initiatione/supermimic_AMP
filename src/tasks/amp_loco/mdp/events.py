@@ -3,6 +3,8 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
+import mujoco
+import numpy as np
 import torch
 
 from mjlab.entity import Entity
@@ -15,6 +17,54 @@ from src.tasks.amp_loco.ampmotion_loader import MotionLoader
 from src.tasks.amp_loco.mdp.terminations import DelayedTerminationManager
 
 _DEFAULT_ASSET_CFG = SceneEntityCfg("robot")
+_TERRAIN_GEOM_GROUP = np.array([1, 0, 0, 0, 0, 0], dtype=np.uint8)
+_DOWN_VEC = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+
+
+def _query_terrain_footprint_max_z(
+    env: ManagerBasedRlEnv,
+    xy: torch.Tensor,
+    fallback_z: torch.Tensor,
+    footprint_radius: float = 0.45,
+) -> torch.Tensor:
+    """Query max static-terrain elevation under a 5-point footprint around each (x, y)."""
+    mj_model = env.sim.mj_model
+    static_data = getattr(env, "_terrain_ray_mjdata", None)
+    if static_data is None:
+        static_data = mujoco.MjData(mj_model)
+        mujoco.mj_forward(mj_model, static_data)
+        env._terrain_ray_mjdata = static_data
+
+    xy_np = xy.detach().cpu().numpy().astype(np.float64, copy=False)
+    fb_np = fallback_z.detach().cpu().numpy().astype(np.float64, copy=False)
+    n = xy_np.shape[0]
+    out_z = np.empty(n, dtype=np.float64)
+    offsets = (
+        (0.0, 0.0),
+        (footprint_radius, 0.0),
+        (-footprint_radius, 0.0),
+        (0.0, footprint_radius),
+        (0.0, -footprint_radius),
+    ) if footprint_radius > 0.0 else ((0.0, 0.0),)
+    geomid = np.zeros(1, dtype=np.int32)
+    pnt = np.empty(3, dtype=np.float64)
+    ray_start_z = 20.0
+    for i in range(n):
+        x0, y0 = xy_np[i, 0], xy_np[i, 1]
+        best_z = -np.inf
+        for dx, dy in offsets:
+            pnt[0] = x0 + dx
+            pnt[1] = y0 + dy
+            pnt[2] = ray_start_z
+            dist = mujoco.mj_ray(
+                mj_model, static_data, pnt, _DOWN_VEC, _TERRAIN_GEOM_GROUP, 1, -1, geomid
+            )
+            if dist >= 0.0:
+                hit_z = ray_start_z - dist
+                if hit_z > best_z:
+                    best_z = hit_z
+        out_z[i] = best_z if np.isfinite(best_z) else fb_np[i]
+    return torch.as_tensor(out_z, device=xy.device, dtype=fallback_z.dtype)
 
 
 class MotionResetManager:
@@ -89,6 +139,9 @@ class MotionResetManager:
         env_ids: torch.Tensor | None,
         motion_dir: str,
         asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+        terrain_xy_range: float = 0.0,
+        recovery_clearance: float = 0.03,
+        footprint_radius: float = 0.45,
     ) -> None:
         if env_ids is None:
             env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
@@ -108,15 +161,27 @@ class MotionResetManager:
 
         # Reset normal envs with walk/run data.
         if len(normal_ids) > 0:
-            self._write_reset_state(env, normal_ids, self.walk_run_frames[motion_dir], asset_cfg, pool_name="walk_run")
+            self._write_reset_state(
+                env, normal_ids, self.walk_run_frames[motion_dir], asset_cfg,
+                pool_name="walk_run", terrain_xy_range=terrain_xy_range,
+                recovery_clearance=0.0, footprint_radius=0.2,
+            )
 
         # Reset delay envs with recovery data (fallback to walk/run if unavailable).
         if len(delay_ids) > 0:
             recovery = self.recovery_frames.get(motion_dir)
             if recovery is not None:
-                self._write_reset_state(env, delay_ids, recovery, asset_cfg, pool_name="recovery")
+                self._write_reset_state(
+                    env, delay_ids, recovery, asset_cfg,
+                    pool_name="recovery", terrain_xy_range=terrain_xy_range,
+                    recovery_clearance=recovery_clearance, footprint_radius=footprint_radius,
+                )
             else:
-                self._write_reset_state(env, delay_ids, self.walk_run_frames[motion_dir], asset_cfg, pool_name="walk_run")
+                self._write_reset_state(
+                    env, delay_ids, self.walk_run_frames[motion_dir], asset_cfg,
+                    pool_name="walk_run", terrain_xy_range=terrain_xy_range,
+                    recovery_clearance=0.0, footprint_radius=0.2,
+                )
 
     def _get_delay_env_mask(self, env: ManagerBasedRlEnv) -> torch.Tensor | None:
         """Get delay env mask from DelayedTerminationManager if installed."""
@@ -132,6 +197,9 @@ class MotionResetManager:
         frames: dict[str, torch.Tensor],
         asset_cfg: SceneEntityCfg,
         pool_name: str = "walk_run",
+        terrain_xy_range: float = 0.0,
+        recovery_clearance: float = 0.0,
+        footprint_radius: float = 0.2,
     ) -> None:
         total_frames = frames["root_pos"].shape[0]
         num_reset = len(env_ids)
@@ -164,8 +232,19 @@ class MotionResetManager:
         positions = env.scene.env_origins[env_ids].clone()
 
         # --- Key Fix for terrain ---
-        terrain_z = positions[:, 2].clone()
-        positions[:, 2] = terrain_z + root_pos[:, 2]
+        terrain = env.scene.terrain
+        is_rough = terrain is not None and terrain.cfg.terrain_type == "generator"
+        if is_rough:
+            if terrain_xy_range > 0.0:
+                xy_jitter = (torch.rand((num_reset, 2), device=env.device) * 2.0 - 1.0) * terrain_xy_range
+                positions[:, :2] += xy_jitter
+            terrain_z = _query_terrain_footprint_max_z(
+                env, positions[:, :2], positions[:, 2], footprint_radius=footprint_radius
+            )
+            positions[:, 2] = terrain_z + root_pos[:, 2] + recovery_clearance
+        else:
+            terrain_z = positions[:, 2].clone()
+            positions[:, 2] = terrain_z + root_pos[:, 2]
 
         root_pose = torch.cat([positions, root_quat], dim=-1)
         asset.write_root_link_pose_to_sim(root_pose, env_ids=env_ids)
@@ -272,6 +351,9 @@ def reset_from_motion_data(
     env_ids: torch.Tensor | None,
     motion_dir: str,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    terrain_xy_range: float = 0.0,
+    recovery_clearance: float = 0.03,
+    footprint_radius: float = 0.45,
 ) -> None:
     """Reset event: reset envs from random motion frames, with delay support."""
     MotionResetManager.get().reset(
@@ -279,4 +361,7 @@ def reset_from_motion_data(
         env_ids=env_ids,
         motion_dir=motion_dir,
         asset_cfg=asset_cfg,
+        terrain_xy_range=terrain_xy_range,
+        recovery_clearance=recovery_clearance,
+        footprint_radius=footprint_radius,
     )

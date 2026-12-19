@@ -58,6 +58,16 @@ def terrain_levels_vel(
   )
   move_down *= ~move_up
 
+  # Recovery envs start fallen and spend part of the episode standing up; avoid
+  # unfairly demoting them based on walking distance (demote only on termination).
+  delay_mask = getattr(env.termination_manager, "_delay_env_mask", None)
+  if isinstance(delay_mask, torch.Tensor):
+    is_delay = delay_mask[env_ids]
+    terminated = env.termination_manager.terminated[env_ids]
+    rec_move_up = (~terminated) & (distance > terrain_generator.size[0] / 4)
+    move_up = torch.where(is_delay, rec_move_up, move_up)
+    move_down = torch.where(is_delay, terminated & ~rec_move_up, move_down)
+
   # Update terrain levels.
   terrain.update_env_origins(env_ids, move_up, move_down)
 

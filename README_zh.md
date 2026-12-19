@@ -1,28 +1,30 @@
-# SuperMimic — Unitree G1 世界模型强化学习
+# SuperMimic — Unitree G1 与 EngineAI T800 世界模型强化学习
 
-[English](README.md)
+[English](README.md) · [T800 优化日志](docs/T800_OPTIMIZATION_LOG.md)
 
-本项目基于 mjlab，使用 SuperMimic/WMRL 训练 G1 速度跟踪与跌倒恢复策略。学习流程为：真实仿真采集 → 世界模型拟合 → 想象轨迹 BPTT 更新 actor → GAE 目标拟合 critic。AMP 任务额外训练运动风格判别器；普通速度任务不使用 AMP。
+本项目基于 mjlab，使用 SuperMimic/WMRL 训练 Unitree G1（29-DoF）和 EngineAI T800（25-DoF）的速度跟踪与跌倒恢复策略。学习流程为：真实仿真采集 → 世界模型拟合（`GenCoord` + `Bryson`）→ 想象轨迹 BPTT 更新 actor（`Muon` + `LayerNorm/GELU`）→ GAE 目标拟合 critic。AMP 任务额外训练运动风格判别器；普通速度任务不使用 AMP。
 
 当前训练不使用 PPO 优化器、概率比裁剪、KL 调度或 teacher。`rsl_rl` 仍提供网络、归一化及 mjlab 导入兼容，尚未从依赖中删除。新训练随机初始化网络，不需要预训练 checkpoint。
 
 ## 支持的任务
 
-| 任务 ID | 地形 | AMP | 默认环境数 | 实验目录名 |
-|---|---|---|---:|---|
-| `Unitree-G1-AMP-Flat` | 平地 | 开启 | 4090 | `g1_supermimic_locomotion` |
-| `Unitree-G1-AMP-Rough` | 随机崎岖地形 | 开启 | 512 | `g1_supermimic_amp_rough` |
-| `Unitree-G1-Flat` | 平地 | 关闭 | 4090 | `g1_supermimic_velocity_flat` |
-| `Unitree-G1-Rough` | 随机崎岖地形 | 关闭 | 512 | `g1_supermimic_velocity_rough` |
+| 任务 ID | 机器人 (DoF) | 地形 | AMP | 默认环境数 | 实验目录名 |
+|---|---|---|---:|---:|---|
+| `Unitree-G1-AMP-Flat` | G1 (29) | 平地 | 开启 | 4090 | `g1_supermimic_locomotion` |
+| `Unitree-G1-AMP-Rough` | G1 (29) | 随机崎岖地形 | 开启 | 512 | `g1_supermimic_amp_rough` |
+| `Unitree-G1-Flat` | G1 (29) | 平地 | 关闭 | 4090 | `g1_supermimic_velocity_flat` |
+| `Unitree-G1-Rough` | G1 (29) | 随机崎岖地形 | 关闭 | 512 | `g1_supermimic_velocity_rough` |
+| `EngineAI-T800-AMP-Flat` | T800 (25) | 平地 | 开启 | 4090 | `t800_supermimic_locomotion` |
+| `EngineAI-T800-AMP-Rough` | T800 (25) | 随机崎岖地形 | 开启 | 512 | `t800_supermimic_amp_rough` |
 
-四个任务均使用四帧、按时间排列的 actor 观测，输出 29 个关节动作，默认控制频率为 50 Hz。AMP Flat 输入为 384 维，其余任务的网络和归一化尺寸按任务构建。
+所有任务的 actor 均使用四帧、按时间排列的观测，默认控制频率为 50 Hz。AMP Flat 输入在 G1（29 关节）为 384 维，在 T800（25 关节）为 336 维，其余任务的网络和归一化尺寸按任务构建。
 
-- **AMP Flat**：想象阶段使用现有解析观测、奖励和延迟恢复逻辑；观测噪声来自任务配置。
-- **其余三个任务**：保留原生环境奖励及终止条件，用真实转移监督观测、奖励、终止及恢复计数模型头；终止/截断边界不提供观测监督。想象阶段通过学习的观测头预测后续观测，命令、执行动作和普通速度任务的步态相位使用明确的更新规则。
+- **AMP Flat（`Unitree-G1-AMP-Flat`、`EngineAI-T800-AMP-Flat`）**：想象阶段使用解析观测、奖励和延迟恢复逻辑（T800 启用 `recovery_fallen_only` 倒地帧过滤与 5 倍高度恢复奖励缩放）；观测噪声来自任务配置。
+- **其余任务（`Rough` 与普通 `Flat`）**：保留原生环境奖励及终止条件，用真实转移监督观测、奖励、终止及恢复计数模型头；终止/截断边界不提供观测监督。想象阶段通过学习的观测头预测后续观测，命令、执行动作和普通速度任务的步态相位使用明确的更新规则。
 - **Rough**：保留地形扫描与地形课程，想象中的后续扫描由观测头预测。
 - **普通速度任务**：保留速度跟踪和步态奖励，不加载 AMP 专家动作、不训练判别器。
 
-训练使用单张 CUDA GPU 和 TensorBoard。固定恢复评估、现有 ONNX sim2sim 及机器人部署导出仅支持 **AMP Flat**；四个任务均支持对应 checkpoint 的 mjlab 播放。已有验证覆盖小规模训练链路，尚未验证新增任务的长期收敛。
+训练使用单张 CUDA GPU 和 TensorBoard。固定恢复评估、现有 ONNX 导出与交互式 MuJoCo sim2sim 支持 **AMP Flat**（G1 与 T800）；真机 C++ 部署面向 G1（`deploy/deploy_g1_cpp.py`）；全部六个任务均支持对应 checkpoint 的 mjlab 播放。关于 T800 执行器参数、跌倒起立采样过滤、`GenCoord`/`Bryson`/`Muon`/`ReturnSampler` 及 sim2sim 渲染优化详情，见 [docs/T800_OPTIMIZATION_LOG.md](docs/T800_OPTIMIZATION_LOG.md)。
 
 ## 环境准备
 
@@ -63,17 +65,21 @@ PYTHON
 ```text
 src/assets/motions/g1/amp/WalkandRun/
 src/assets/motions/g1/amp/Recovery/
+src/assets/motions/t800/amp/WalkandRun/
+src/assets/motions/t800/amp/Recovery/
 ```
 
 ## 从零训练
 
-选择一个任务运行。以下命令均训练到总计 14000 轮，每 1000 轮保存 checkpoint；环境数采用任务默认值：
+选择一个任务运行。以下命令默认训练到 14000 轮（T800 跌倒起立长视野可设为 60000 轮并配合 `--supermimic.horizon=48`），每 1000 轮保存 checkpoint；环境数采用任务默认值：
 
 ```bash
 python scripts/train.py Unitree-G1-AMP-Flat --agent.max-iterations=14000 --agent.run-name=wmrl_scratch --agent.save-interval=1000
 python scripts/train.py Unitree-G1-AMP-Rough --agent.max-iterations=14000 --agent.run-name=wmrl_scratch --agent.save-interval=1000
 python scripts/train.py Unitree-G1-Flat --agent.max-iterations=14000 --agent.run-name=wmrl_scratch --agent.save-interval=1000
 python scripts/train.py Unitree-G1-Rough --agent.max-iterations=14000 --agent.run-name=wmrl_scratch --agent.save-interval=1000
+python scripts/train.py EngineAI-T800-AMP-Flat --agent.max-iterations=60000 --agent.run-name=t800_wmrl --agent.save-interval=1000 --supermimic.horizon=48
+python scripts/train.py EngineAI-T800-AMP-Rough --agent.max-iterations=14000 --agent.run-name=t800_wmrl_rough --agent.save-interval=1000
 ```
 
 只执行所需任务的那一行。省略 `--agent.max-iterations` 时默认总轮数为 **100001**。默认 seed 为 **42**，训练 episode 为 5 秒，间隔推扰关闭；Rough 保留地形课程。`--backend supermimic` 与默认的 `wmrl` 等价。
@@ -107,18 +113,19 @@ python scripts/train.py Unitree-G1-Flat \
 
 | 项目 | 默认值 / 用法 |
 |---|---|
-| 世界模型 | 2048×3 隐藏层，8 步预测损失，每轮 10 次 WM 更新 |
-| WM / actor 等效 batch | 2048 / 1024 |
-| WM / actor microbatch | 2048 / 1024；缩小可减少训练显存，保留等效 batch |
-| 想象长度 | `--supermimic.horizon=32` |
-| 初始采集 / replay 容量 | 64 / 256 个向量步 |
+| 世界模型 | 2048×3 隐藏层、`GenCoord` 动力学、`Bryson` 加权 8 步预测损失、每轮 10 次 WM 更新、紧凑 `SimContext`、`scale_actions=True` |
+| WM / actor 等效 batch | 2048 / 4096 |
+| WM / actor microbatch | 2048 / 4096；缩小可减少训练显存，保留等效 batch |
+| 想象长度 | `--supermimic.horizon=32`（T800 跌倒起立长视野建议设为 `48`） |
+| 初始采集 / replay 容量 | 64 / 256 个向量步（`slim_replay=True`） |
 | 模型预训练 | 500 轮，计入 `--agent.max-iterations`；正常训练总轮数须大于此值 |
-| Critic | 想象 GAE 目标，5 个 epoch、4 个 minibatch |
-| 初始 actor / WM / critic 学习率 | `2e-4`；余弦调度到 250000 轮时降至初值的 0.03 |
+| 网络与 Critic | Actor/Critic 使用 `LayerNorm + GELU`；想象 GAE 目标、5 个 epoch、4 个 minibatch（`critic_value_clamp=-1.0`） |
+| 优化器与学习率 | `Muon`（2D 线性权重）+ `Adam`；初始学习率 `2e-4`，余弦调度到 250000 轮时降至初值的 0.03 |
 | AMP 判别器学习率 | `--supermimic.discriminator-lr=1e-5`，仅 AMP 任务使用 |
-| 探索噪声标准差 | 0.1 |
-| 采集比例 | `--supermimic.utd=0.4`，平均每轮更新采集 2.5 个向量步 |
-| 精度 / 编译 | FP32 / 开启；仿真和几何计算仍为 FP32 |
+| 探索噪声标准差 | `0.1` → `0.01`（`10000` 轮衰减） |
+| 重置采样 | 基于回报的 `DualPoolReturnSampler`（`--supermimic.reset-sampling=return`） |
+| 采集比例 | `--supermimic.utd=0.4`，平均每轮更新采集 2.5 个向量步（`holdout_fraction=0.0`） |
+| 精度 / 编译 | `bf16` / 开启 `torch.compile`；仿真和几何计算仍为 FP32 |
 | GPU / 日志 | GPU 0 / TensorBoard |
 
 常用调整：`--env.scene.num-envs=256` 调整并行环境数；`--supermimic.wm-microbatch=512 --supermimic.actor-microbatch=256` 减少网络训练显存；`--supermimic.compile=False` 跳过首次编译；`--supermimic.precision=bf16` 改用 BF16。首次编译可能需要数分钟。环境数、网络宽度及 batch 都会影响显存，默认环境数并不保证适合所有 GPU。
@@ -202,19 +209,24 @@ python scripts/train.py Unitree-G1-AMP-Flat \
 
 评估使用相同 seed，写入运行目录的 `evaluation.json`；AMP 返回使用候选策略自身的判别器，不能作为跨 checkpoint 的统一评分。其他任务当前使用对应的播放入口检查表现。
 
-安装 ONNX 依赖后，导出自己训练的 AMP Flat checkpoint：
+安装 ONNX 依赖后，导出自己训练的 AMP Flat checkpoint（支持 `Unitree-G1-AMP-Flat` 与 `EngineAI-T800-AMP-Flat`）：
 
 ```bash
 python scripts/export_sim2sim.py \
-  --checkpoint-file logs/rsl_rl/g1_supermimic_locomotion/YOUR_RUN_DIRECTORY/model_14000.pt \
-  --output-dir deploy/wmrl
+  --checkpoint-file runs/t800_wmrl_v7_b4096_h48/actor_32000.pt \
+  --output-dir deploy/t800_v7_32k
 
-python scripts/sim2sim.py Unitree-G1-AMP-Flat \
-  --policy deploy/wmrl/policy.onnx \
-  --viewer native --duration 60 --command 0.5 0 0
+python scripts/sim2sim.py EngineAI-T800-AMP-Flat \
+  --policy deploy/t800_v7_32k/policy.onnx \
+  --checkpoint runs/t800_wmrl_v7_b4096_h48/actor_32000.pt \
+  --viewer native --command 0.5 0 0 --record video/t800_demo.mp4
 ```
 
-导出包含 `policy.onnx`、`policy.json` 与 `scene.zip`；ONNX 内嵌归一化，导出器用 100 组输入核对 PyTorch/ONNX 数值一致性。无窗口运行使用 `--viewer none`，可加 `--output /tmp/sim2sim.json` 保存指标。现有导出器和 sim2sim 的 384 维 AMP Flat 输入协议不适用于其他三个任务。
+导出包含 `policy.onnx`、`policy.json` 与 `scene.zip`；ONNX 内嵌归一化，导出器用 100 组输入核对 PyTorch/ONNX 数值一致性。`scripts/sim2sim.py` 支持以下交互与录制能力：
+- 传入 `--checkpoint` 时通过 CUDA Graph 以 50 Hz 实时渲染世界模型预测的橙色完整机器人与轨迹；
+- 机器人头顶显示目标指令速度（绿）与实际速度（青）双箭头；
+- 使用无冲突快捷键（避开 MuJoCo 内置字母与 `0–5` 快捷键）：`方向键` 调 `vx/vy`、`,`/`. ` 调 `wz`、`/` 或 `Enter` 急停、`7/8/9`（或 `F9/F10/F11`）切 `0/0.8/1.5 m/s`、`6`（或 `F12`）强推力、`'` 切换速度箭头、`;` 切换想象轨迹；
+- `--record out.mp4` 导出 H.264 MP4 Demo 视频（`--viewer native` 下先无损零卡顿记录轨迹，关窗后自动离屏渲染；`--viewer none` 下直接离屏录制）。也可加 `--output /tmp/sim2sim.json` 保存指标。现有导出器和 sim2sim 支持 `Unitree-G1-AMP-Flat`（384 维输入）和 `EngineAI-T800-AMP-Flat`（336 维输入），不适用于 Rough 或普通速度任务。
 
 ## 机器人部署
 
@@ -250,10 +262,11 @@ python deploy/deploy_g1_cpp.py --net eth0 --policy deploy/wmrl/policy.onnx
 | `supermimic/evaluation/` | AMP Flat 固定场景评估 |
 | `deploy/` | ONNX 资产与机器人通信 |
 
-无需 pytest，可运行迁移回归测试：
+无需 pytest，可运行回归测试：
 
 ```bash
 python supermimic/tests/test_task_model.py
+python supermimic/tests/test_upgrades.py
 ```
 
 当前验证包括 5 项回归测试、四个任务在 16 个环境与缩小网络上的采集/预训练/actor/critic 更新和策略重载、三个新增任务的续训，以及 AMP Rough 的 BF16 编译更新。此结果验证运行链路，不建立长期训练收敛或实机可用性结论。

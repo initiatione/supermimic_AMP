@@ -1,28 +1,30 @@
-# SuperMimic — World-model reinforcement learning for Unitree G1
+# SuperMimic — World-model reinforcement learning for Unitree G1 & EngineAI T800
 
-[中文说明](README_zh.md)
+[中文说明](README_zh.md) · [T800 Optimization Log](docs/T800_OPTIMIZATION_LOG.md)
 
-Built on mjlab, this project trains G1 velocity tracking and fall recovery with SuperMimic/WMRL: real simulation collection → world-model fitting → imagined BPTT actor updates → critic fitting with GAE targets. AMP tasks additionally train a motion-style discriminator; ordinary velocity tasks do not use AMP.
+Built on mjlab, this project trains Unitree G1 (29-DoF) and EngineAI T800 (25-DoF) velocity tracking and fall recovery with SuperMimic/WMRL: real simulation collection → world-model fitting (`GenCoord` + `Bryson`) → imagined BPTT actor updates (`Muon` + `LayerNorm/GELU`) → critic fitting with GAE targets. AMP tasks additionally train a motion-style discriminator; ordinary velocity tasks do not use AMP.
 
 Training uses no PPO optimizer, probability-ratio clipping, KL schedule or teacher. `rsl_rl` remains a dependency for networks, normalization and mjlab import compatibility. New runs initialize networks from scratch and require no pretrained checkpoint.
 
 ## Supported tasks
 
-| Task ID | Terrain | AMP | Default environments | Experiment directory |
-|---|---|---|---:|---|
-| `Unitree-G1-AMP-Flat` | Plane | Enabled | 4090 | `g1_supermimic_locomotion` |
-| `Unitree-G1-AMP-Rough` | Generated rough terrain | Enabled | 512 | `g1_supermimic_amp_rough` |
-| `Unitree-G1-Flat` | Plane | Disabled | 4090 | `g1_supermimic_velocity_flat` |
-| `Unitree-G1-Rough` | Generated rough terrain | Disabled | 512 | `g1_supermimic_velocity_rough` |
+| Task ID | Robot (DoF) | Terrain | AMP | Default envs | Experiment directory |
+|---|---|---|---:|---:|---|
+| `Unitree-G1-AMP-Flat` | G1 (29) | Plane | Enabled | 4090 | `g1_supermimic_locomotion` |
+| `Unitree-G1-AMP-Rough` | G1 (29) | Generated rough terrain | Enabled | 512 | `g1_supermimic_amp_rough` |
+| `Unitree-G1-Flat` | G1 (29) | Plane | Disabled | 4090 | `g1_supermimic_velocity_flat` |
+| `Unitree-G1-Rough` | G1 (29) | Generated rough terrain | Disabled | 512 | `g1_supermimic_velocity_rough` |
+| `EngineAI-T800-AMP-Flat` | T800 (25) | Plane | Enabled | 4090 | `t800_supermimic_locomotion` |
+| `EngineAI-T800-AMP-Rough` | T800 (25) | Generated rough terrain | Enabled | 512 | `t800_supermimic_amp_rough` |
 
-All four actors use four time-ordered observation frames and produce 29 joint actions at a default control rate of 50 Hz. AMP Flat has 384 inputs; network and normalization sizes for other tasks are derived from their observations.
+All actors use four time-ordered observation frames at a default control rate of 50 Hz. AMP Flat has 384 actor inputs for G1 (29 joints) and 336 for T800 (25 joints); network and normalization sizes for other tasks are derived from their observations.
 
-- **AMP Flat:** imagination uses the existing analytic observation, reward and delayed-recovery logic. Observation noise follows the task configuration.
-- **The other three tasks:** retain their native environment rewards and termination conditions. Real transitions supervise observation, reward, termination and recovery-counter heads; terminal/truncated boundaries do not supply observation targets. During imagination, learned heads predict subsequent observations, while commands, executed actions and velocity-task gait phase follow explicit update rules.
+- **AMP Flat (`Unitree-G1-AMP-Flat`, `EngineAI-T800-AMP-Flat`):** imagination uses the analytic observation, reward and delayed-recovery logic (with `recovery_fallen_only` filtering and 5× height-recovery reward scaling for T800). Observation noise follows the task configuration.
+- **The other tasks (`Rough`, ordinary `Flat`):** retain their native environment rewards and termination conditions. Real transitions supervise observation, reward, termination and recovery-counter heads; terminal/truncated boundaries do not supply observation targets. During imagination, learned heads predict subsequent observations, while commands, executed actions and velocity-task gait phase follow explicit update rules.
 - **Rough tasks:** retain terrain scans and terrain curriculum. The observation head predicts subsequent scans during imagination.
 - **Ordinary velocity tasks:** retain velocity and gait rewards, load no AMP motion experts, and train no discriminator.
 
-Training supports one CUDA GPU and TensorBoard. Fixed recovery evaluation, the current ONNX sim2sim bundle and robot deployment export support **AMP Flat only**. All four tasks support mjlab playback with a matching checkpoint. Small training checks have passed; long-run convergence of the new tasks has not been established.
+Training supports one CUDA GPU and TensorBoard. Fixed recovery evaluation, the current ONNX sim2sim bundle and interactive MuJoCo sim2sim support **AMP Flat** (`Unitree-G1-AMP-Flat` and `EngineAI-T800-AMP-Flat`); robot deployment C++ transport targets G1 (`deploy/deploy_g1_cpp.py`). All six tasks support mjlab playback with a matching checkpoint. For details on T800 actuators, fall-recovery reset filtering, `GenCoord`/`Bryson`/`Muon`/`ReturnSampler` and sim2sim improvements, see [docs/T800_OPTIMIZATION_LOG.md](docs/T800_OPTIMIZATION_LOG.md).
 
 ## Environment
 
@@ -63,17 +65,21 @@ Do not remove `history_ordering="time"` to bypass the patch: observation orderin
 ```text
 src/assets/motions/g1/amp/WalkandRun/
 src/assets/motions/g1/amp/Recovery/
+src/assets/motions/t800/amp/WalkandRun/
+src/assets/motions/t800/amp/Recovery/
 ```
 
 ## Train from scratch
 
-Choose one task. Each command trains to 14000 total iterations and saves every 1000 iterations, using the task's default environment count:
+Choose one task. Each command trains to 14000 total iterations (or e.g. 60000 for T800 recovery with `--supermimic.horizon=48`) and saves every 1000 iterations, using the task's default environment count:
 
 ```bash
 python scripts/train.py Unitree-G1-AMP-Flat --agent.max-iterations=14000 --agent.run-name=wmrl_scratch --agent.save-interval=1000
 python scripts/train.py Unitree-G1-AMP-Rough --agent.max-iterations=14000 --agent.run-name=wmrl_scratch --agent.save-interval=1000
 python scripts/train.py Unitree-G1-Flat --agent.max-iterations=14000 --agent.run-name=wmrl_scratch --agent.save-interval=1000
 python scripts/train.py Unitree-G1-Rough --agent.max-iterations=14000 --agent.run-name=wmrl_scratch --agent.save-interval=1000
+python scripts/train.py EngineAI-T800-AMP-Flat --agent.max-iterations=60000 --agent.run-name=t800_wmrl --agent.save-interval=1000 --supermimic.horizon=48
+python scripts/train.py EngineAI-T800-AMP-Rough --agent.max-iterations=14000 --agent.run-name=t800_wmrl_rough --agent.save-interval=1000
 ```
 
 Run only the line for your chosen task. Without `--agent.max-iterations`, the default total is **100001**. The default seed is **42**, training episodes last 5 seconds, interval pushes are disabled, and Rough retains terrain curriculum. `--backend supermimic` aliases the default `wmrl` backend.
@@ -107,18 +113,19 @@ python scripts/train.py Unitree-G1-Flat \
 
 | Setting | Default / usage |
 |---|---|
-| World model | Three 2048-wide hidden layers, eight-step prediction loss, 10 WM updates per iteration |
-| WM / actor effective batch | 2048 / 1024 |
-| WM / actor microbatch | 2048 / 1024; smaller values reduce training memory while retaining effective batches |
-| Imagination horizon | `--supermimic.horizon=32` |
-| Initial collection / replay capacity | 64 / 256 vector steps |
+| World model | Three 2048-wide hidden layers, `GenCoord` dynamics, `Bryson` weighted 8-step loss, 10 WM updates/iter, compact `SimContext`, `scale_actions=True` |
+| WM / actor effective batch | 2048 / 4096 |
+| WM / actor microbatch | 2048 / 4096; smaller values reduce training memory while retaining effective batches |
+| Imagination horizon | `--supermimic.horizon=32` (use `48` for long-horizon T800 fall recovery) |
+| Initial collection / replay capacity | 64 / 256 vector steps (`slim_replay=True`) |
 | Model pretraining | 500 iterations, included in `--agent.max-iterations`; normal training must exceed this count |
-| Critic | Imagined GAE targets, five epochs and four minibatches |
-| Initial actor / WM / critic learning rate | `2e-4`; cosine schedule reaches 0.03 of the initial rate at 250000 iterations |
+| Networks & critic | Actor/Critic with `LayerNorm + GELU`; imagined GAE targets, five epochs and four minibatches (`critic_value_clamp=-1.0`) |
+| Optimizer & LR | `Muon` (2D linear weights) + `Adam`; initial LR `2e-4`, cosine schedule reaches 0.03 of initial at 250000 iterations |
 | AMP discriminator learning rate | `--supermimic.discriminator-lr=1e-5`, AMP tasks only |
-| Exploration standard deviation | 0.1 |
-| Collection ratio | `--supermimic.utd=0.4`, averaging 2.5 vector steps collected per update |
-| Precision / compilation | FP32 / enabled; simulation and geometry remain FP32 |
+| Exploration standard deviation | `0.1` → `0.01` over `10000` updates |
+| Reset sampling | Return-based `DualPoolReturnSampler` (`--supermimic.reset-sampling=return`) |
+| Collection ratio | `--supermimic.utd=0.4`, averaging 2.5 vector steps collected per update (`holdout_fraction=0.0`) |
+| Precision / compilation | `bf16` / `torch.compile` enabled; simulation and geometry remain FP32 |
 | GPU / logger | GPU 0 / TensorBoard |
 
 Common overrides: `--env.scene.num-envs=256` changes parallelism; `--supermimic.wm-microbatch=512 --supermimic.actor-microbatch=256` reduces network-training memory; `--supermimic.compile=False` skips initial compilation; `--supermimic.precision=bf16` selects BF16. Initial compilation can take several minutes. Environment count, network width and batches all affect memory; the default environment count is not a guarantee of fitting every GPU.
@@ -202,19 +209,24 @@ python scripts/train.py Unitree-G1-AMP-Flat \
 
 Evaluation uses the same seed and writes `evaluation.json` to the run directory. AMP returns use the candidate's own discriminator and are not a shared score across checkpoints. Use matching-task playback to inspect other tasks.
 
-After installing ONNX dependencies, export your trained AMP Flat checkpoint:
+After installing ONNX dependencies, export your trained AMP Flat checkpoint (`Unitree-G1-AMP-Flat` or `EngineAI-T800-AMP-Flat`):
 
 ```bash
 python scripts/export_sim2sim.py \
-  --checkpoint-file logs/rsl_rl/g1_supermimic_locomotion/YOUR_RUN_DIRECTORY/model_14000.pt \
-  --output-dir deploy/wmrl
+  --checkpoint-file runs/t800_wmrl_v7_b4096_h48/actor_32000.pt \
+  --output-dir deploy/t800_v7_32k
 
-python scripts/sim2sim.py Unitree-G1-AMP-Flat \
-  --policy deploy/wmrl/policy.onnx \
-  --viewer native --duration 60 --command 0.5 0 0
+python scripts/sim2sim.py EngineAI-T800-AMP-Flat \
+  --policy deploy/t800_v7_32k/policy.onnx \
+  --checkpoint runs/t800_wmrl_v7_b4096_h48/actor_32000.pt \
+  --viewer native --command 0.5 0 0 --record video/t800_demo.mp4
 ```
 
-The bundle contains `policy.onnx`, `policy.json` and `scene.zip`. Normalization is embedded in ONNX; export checks PyTorch/ONNX parity on 100 inputs. For headless execution, use `--viewer none`; optionally add `--output /tmp/sim2sim.json` to save measurements. The current exporter and sim2sim use the 384-input AMP Flat contract and do not support the other three tasks.
+The bundle contains `policy.onnx`, `policy.json` and `scene.zip`. Normalization is embedded in ONNX; export checks PyTorch/ONNX parity on 100 inputs. In `scripts/sim2sim.py`:
+- Passing `--checkpoint` renders the CUDA-Graph world-model imagined robot and trajectory at 50 Hz;
+- Head-top arrows show commanded velocity (green) and actual velocity (cyan);
+- Conflict-free interactive keys avoid MuJoCo built-in letter/digit shortcuts: `Arrows` = `vx/vy`, `,`/`.` = `wz`, `/`/`Enter` = stop, `7/8/9` (`F9/F10/F11`) = `0/0.8/1.5 m/s`, `6` (`F12`) = push, `'` = toggle arrows, `;` = toggle imagined ghost/path;
+- `--record out.mp4` exports an H.264 MP4 demo video (with `--viewer native`, records state traces cleanly at full speed and renders offscreen after closing the window; with `--viewer none`, renders directly offscreen). Optionally add `--output /tmp/sim2sim.json` to save measurements. The current exporter and sim2sim support `Unitree-G1-AMP-Flat` (384 inputs) and `EngineAI-T800-AMP-Flat` (336 inputs) and do not support Rough or ordinary velocity tasks.
 
 ## Robot deployment
 
@@ -250,10 +262,11 @@ Operator sequence: START → nominal pose → A → policy; B/SELECT stops. CRC,
 | `supermimic/evaluation/` | AMP Flat fixed-scenario evaluation |
 | `deploy/` | ONNX assets and robot transport |
 
-Run migration regression tests without pytest:
+Run regression tests without pytest:
 
 ```bash
 python supermimic/tests/test_task_model.py
+python supermimic/tests/test_upgrades.py
 ```
 
 Validation covers five regression tests; collection, pretraining, actor/critic updates and policy reload for all four tasks with 16 environments and reduced networks; resume for the three new tasks; and an AMP Rough BF16 compiled update. These checks establish execution paths, not long-run convergence or deployment readiness.
