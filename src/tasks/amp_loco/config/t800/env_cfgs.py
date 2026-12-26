@@ -89,6 +89,7 @@ def t800_amp_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   if cfg.scene.terrain is not None:
     cfg.scene.terrain.terrain_generator = replace(mdp.T800_ROUGH_TERRAINS_CFG)
     cfg.scene.terrain.terrain_generator.curriculum = True
+    cfg.scene.terrain.max_init_terrain_level = 0
 
   joint_pos_action = cfg.actions["joint_pos"]
   assert isinstance(joint_pos_action, JointPositionActionCfg)
@@ -118,13 +119,13 @@ def t800_amp_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   cfg.events["init_motion_loader"].params["motion_dir"] = _motion_dir
   cfg.events["init_motion_loader"].params["recovery_dir"] = _recovery_dir
   cfg.events["reset_from_motion"].params["motion_dir"] = _motion_dir
-  cfg.events["reset_from_motion"].params["terrain_xy_range"] = 1.5
+  cfg.events["reset_from_motion"].params["terrain_xy_range"] = 0.8
   cfg.events["reset_from_motion"].params["recovery_clearance"] = 0.03
 
   cfg.rewards["track_anchor_linear_velocity"].params["anchor_cfg"].body_names = (anchor_name,)
-  cfg.rewards["track_anchor_linear_velocity"].params["std"] = 0.5
+  cfg.rewards["track_anchor_linear_velocity"].params["std"] = 1.0
   cfg.rewards["track_anchor_angular_velocity"].params["anchor_cfg"].body_names = (anchor_name,)
-  cfg.rewards["track_anchor_angular_velocity"].params["std"] = 0.75
+  cfg.rewards["track_anchor_angular_velocity"].params["std"] = 1.0
   cfg.rewards["foot_slip"].params["asset_cfg"].site_names = site_names
   cfg.rewards["self_collisions"] = RewardTermCfg(
     func=mdp.self_collision_cost,

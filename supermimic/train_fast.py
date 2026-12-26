@@ -23,7 +23,7 @@ from supermimic.core.fast import FastP4
 from supermimic.core.checkpoint import AsyncCheckpointer,atomic_link_or_copy,rng_state,restore_rng,sha256
 from supermimic.mdp.amp import AMPFeatures,DifferentiableAMP,DiscriminatorUpdates
 from supermimic.mdp.recovery import RecoveryHeads
-from supermimic.core.policy import ROOT, load_policy, create_policy
+from supermimic.core.policy import ROOT, load_policy, create_policy, warm_start_actor_from_checkpoint
 from supermimic.core.bootstrap import fit_initial_statistics, pretrain, exploration_std
 from supermimic.core.logging import progress
 from supermimic.core.batching import world_model_update, accumulate_imagination, learning_rate
@@ -39,7 +39,7 @@ DEFAULTS={'num_envs':4090,'batch_size':4096,'wm_batch_size':2048,'buffer_steps':
           'actor_layer_norm':True,'actor_hidden_dims':'512,256,128',
           'critic_value_clamp':-1.0,'critic_layer_norm':True,
           'cuda_graphs':False,'compile_mode':'default','activation_checkpointing':False,
-          'async_checkpoint':True,'slim_replay':True,
+          'async_checkpoint':True,'slim_replay':True,'actor_warmup_updates':0,
           'seed':42,'compile':True,'compile_chunk':1,'profile_stages':False,'wm_batch_muon':False,'physics_graph':False,'collection_graphs':False}
 LEGACY_RESUME_DEFAULTS={'batch_size':1024,'actor_microbatch':1024,'precision':'fp32','dynamics_mode':'local_increment',
                         'wm_loss_mode':'delta_std','optimizer':'adam','context_mode':'full',
@@ -53,7 +53,7 @@ _ALLOWED_RESUME_OVERRIDES=(
     'batch_size','wm_microbatch','actor_microbatch','precision','compile','compile_mode',
     'horizon','exploration_initial','exploration_final','exploration_decay_updates',
     'reset_sampling','critic_value_clamp','cuda_graphs','activation_checkpointing','async_checkpoint','slim_replay',
-    'compile_chunk','profile_stages','wm_batch_muon','physics_graph','collection_graphs'
+    'actor_warmup_updates','compile_chunk','profile_stages','wm_batch_muon','physics_graph','collection_graphs'
 )
 
 
@@ -62,7 +62,7 @@ def arguments(argv=None):
     from supermimic.cli import SUPPORTED_TASKS
     p.add_argument('--task', choices=SUPPORTED_TASKS, default=None)
     p.add_argument('--output',type=Path,required=True);p.add_argument('--updates',type=int,default=1000)
-    p.add_argument('--resume',type=Path);p.add_argument('--device',default='cuda:0')
+    p.add_argument('--resume',type=Path);p.add_argument('--init-policy',type=Path,default=None);p.add_argument('--device',default='cuda:0')
     p.add_argument('--checkpoint-every',type=int,default=1000);p.add_argument('--log-every',type=int,default=50)
     p.add_argument('--resume-refill-steps',type=int,default=32)
     p.add_argument('--evaluate',action='store_true',help='Evaluate this policy in real simulation without a baseline checkpoint')
@@ -143,7 +143,7 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
     config['task_model']='learned observation/reward/termination' if learned_task else 'analytic AMP/recovery'
     config['task']='WMRL scratch; startup DR on, random interval pushes off'
     config['initialization']='scratch; no pretrained policy, world model or teacher'
-    config['init_policy'] = resume['config'].get('init_policy') if resume else None
+    config['init_policy'] = resume['config'].get('init_policy') if resume else config['init_policy']
     initialization = 'warm_start' if config['init_policy'] else 'scratch'
     if config['init_policy']:
         config['initialization'] = 'actor and proprioceptive normalizer warm start'
@@ -191,6 +191,12 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
         policy,norm=load_policy(a.resume,a.device) if resume else create_policy(
             a.device,env.obs_buf['actor'].shape[-1],env.obs_buf['critic'].shape[-1],env.action_manager.action.shape[-1],
             actor_layer_norm=a.actor_layer_norm,actor_hidden_dims=actor_hidden)
+        warm_start_frames = None
+        if not resume and a.init_policy is not None:
+            hist_len = cfg.observations['actor'].history_length
+            src_f, dst_f = warm_start_actor_from_checkpoint(policy, norm, a.init_policy, history_length=hist_len)
+            warm_start_frames = (src_f, dst_f, hist_len)
+            print(f'[SuperMimic] Warm-started actor & proprio normalizer from {a.init_policy} (frame {src_f} -> {dst_f}, zero-init extra channels)', flush=True)
         heads=TaskHeads(env) if learned_task else RecoveryHeads(env)
         features=AMPFeatures(env,rl_cfg) if use_amp else None
         amp=DifferentiableAMP(ck,a.device,feature_dim=len(features.bodies)*15) if use_amp else None
@@ -247,6 +253,21 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                           scale_actions=a.scale_actions,action_scale=action_scale,action_offset=action_offset,
                           **extra).to(a.device)
             fit_initial_statistics(wm,norm,replay,train_ids)
+            if warm_start_frames is not None:
+                src_f, dst_f, hist_len = warm_start_frames
+                if dst_f > src_f:
+                    # Populate appended height_scan normalizer stats from warmup replay without touching proprio stats.
+                    sample_obs = replay.sample(min(8192, replay.size * len(train_ids)), 1, train_ids, ['task/observation_history'])['task/observation_history'][:, 0]
+                    scan_flat = sample_obs[:, :, src_f:dst_f]  # (B, H, scan_dim)
+                    scan_mean = scan_flat.mean(dim=0)  # (H, scan_dim)
+                    scan_var = scan_flat.var(dim=0, unbiased=False).clamp_min(1e-4)
+                    scan_std = scan_var.sqrt()
+                    with torch.no_grad():
+                        for f_idx in range(hist_len):
+                            slc = slice(f_idx * dst_f + src_f, (f_idx + 1) * dst_f)
+                            norm._mean[:, slc] = scan_mean[f_idx]
+                            norm._var[:, slc] = scan_var[f_idx]
+                            norm._std[:, slc] = scan_std[f_idx]
         collector.world_model=wm
         if a.collection_graphs:
             collector.enable_graphs()
@@ -369,8 +390,12 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 stats.append(groups.clone() if a.cuda_graphs else groups)
             return torch.stack(losses).mean(), torch.stack(stats).mean(0)
 
-        def _run_actor(starts):
+        def _run_actor(starts, freeze_actor=False):
             opt_wm.zero_grad(set_to_none=True);opt_v.zero_grad(set_to_none=True)
+            if freeze_actor:
+                with torch.no_grad():
+                    rollout=accumulate_imagination(engine,starts,policy.actor,a.actor_microbatch,backward=False,keep_actions=False,timer=timer)
+                return rollout,torch.zeros((),device=a.device)
             with freeze_parameters(wm,critic,*([amp.discriminator] if use_amp else [])):
                 opt_actor.zero_grad(set_to_none=True)
                 rollout=accumulate_imagination(engine,starts,policy.actor,a.actor_microbatch,backward=True,keep_actions=False,timer=timer)
@@ -404,7 +429,11 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
         wm_keys=getattr(wm,'replay_keys',DYNAMICS_KEYS)
         released_warmup = False
         last_primary=None
+        freeze_until=(start_update+a.actor_warmup_updates) if (not resume and a.actor_warmup_updates>0) else 0
+        if freeze_until>0:
+            print(f'[SuperMimic] Freezing actor for {a.actor_warmup_updates} updates (steps {start_update+1}..{freeze_until}) to warm up critic & world model.',flush=True)
         for step in range(start_update+1,a.updates+1):
+            freeze_actor=(step<=freeze_until)
             rate=learning_rate(a.actor_lr,step-1,a.lr_decay_updates)
             wm_rate=learning_rate(2e-4,step-1,a.lr_decay_updates)
             set_lr(opt_actor,rate)
@@ -425,7 +454,7 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 e3.record()
                 metrics=discriminator.update(replay,train_ids,min(a.batch_size,a.wm_batch_size),return_tensors=True) if use_amp else {};e4.record()
                 starts=sample_starts(replay,train_ids,heads,a.batch_size,a.horizon);e5.record()
-                rollout,grad = run_actor(starts)
+                rollout,grad = _run_actor(starts, True) if freeze_actor else run_actor(starts)
                 e6.record()
                 critic_out = train_critic(rollout)
                 e7.record()
@@ -448,14 +477,17 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 t3=time.perf_counter();metrics=discriminator.update(replay,train_ids,min(a.batch_size,a.wm_batch_size),return_tensors=True) if use_amp else {}
                 t4=time.perf_counter();starts=sample_starts(replay,train_ids,heads,a.batch_size,a.horizon)
                 t5=time.perf_counter()
-                rollout,grad=_run_actor(starts);t6=time.perf_counter()
+                rollout,grad=_run_actor(starts,freeze_actor=freeze_actor);t6=time.perf_counter()
                 critic_out=train_critic(rollout);t7=time.perf_counter()
                 policy_out=dict(actor_gradient_norm=grad,
                                 imagined_return=rollout['task_return'].detach(),
                                 recovery_mode_fraction=rollout['recovery_mode_fraction'].detach(),
                                 **critic_out)
                 timing_events.append((t0,t1,t2,t3,t4,t5,t6,t7))
-            actor_updates+=1
+            if not freeze_actor:
+                actor_updates+=1
+            if freeze_until>0 and step==freeze_until:
+                print(f'[SuperMimic] Actor warmup complete at step {step}; unfreezing actor.',flush=True)
             metrics.update(policy_out)
             metrics.update(
                 critic_norm_count=critic.norm.count.detach().float(),

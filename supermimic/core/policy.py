@@ -117,3 +117,68 @@ def load_policy(checkpoint, device):
     policy.load_state_dict(saved['model_state_dict'], strict=True)
     norm.load_state_dict(saved['obs_norm_state_dict'], strict=True)
     return policy, norm
+
+
+@torch.no_grad()
+def warm_start_actor_from_checkpoint(policy, norm, checkpoint, history_length: int = 4, warm_count: int = 500_000):
+    """Transfer actor weights & proprioceptive normalizer stats from a flat or matching checkpoint.
+
+    Supports exact input-dim match as well as flat -> rough expansion where each
+    history frame appends extra exteroceptive channels (e.g. ``height_scan``) whose
+    first-layer input weights are zero-initialized so step-0 behavior matches the
+    source policy exactly.
+    """
+    saved = torch.load(checkpoint, map_location='cpu', weights_only=False)
+    src_actor_sd = {
+        k[len('actor.'):]: v for k, v in saved['model_state_dict'].items() if k.startswith('actor.')
+    }
+    dst_actor_sd = policy.actor.state_dict()
+    if set(src_actor_sd.keys()) != set(dst_actor_sd.keys()):
+        raise ValueError(
+            f'Actor architecture mismatch between {checkpoint} ({sorted(src_actor_sd)}) '
+            f'and target ({sorted(dst_actor_sd)})'
+        )
+    src_in = int(src_actor_sd['0.weight'].shape[1])
+    dst_in = int(dst_actor_sd['0.weight'].shape[1])
+    if src_in % history_length != 0 or dst_in % history_length != 0:
+        raise ValueError(f'Expected obs dims divisible by history_length={history_length}: {src_in} -> {dst_in}')
+    src_frame = src_in // history_length
+    dst_frame = dst_in // history_length
+    if src_frame > dst_frame:
+        raise ValueError(f'Source frame dim {src_frame} exceeds target frame dim {dst_frame}')
+
+    new_sd = {}
+    for k, dst_v in dst_actor_sd.items():
+        src_v = src_actor_sd[k].to(device=dst_v.device, dtype=dst_v.dtype)
+        if k == '0.weight' and src_in != dst_in:
+            w = torch.zeros_like(dst_v)
+            for f in range(history_length):
+                w[:, f * dst_frame : f * dst_frame + src_frame] = src_v[:, f * src_frame : (f + 1) * src_frame]
+            new_sd[k] = w
+        else:
+            if src_v.shape != dst_v.shape:
+                raise ValueError(f'Shape mismatch on actor.{k}: {src_v.shape} vs {dst_v.shape}')
+            new_sd[k] = src_v
+    policy.actor.load_state_dict(new_sd, strict=True)
+
+    src_norm = saved['obs_norm_state_dict']
+    dst_mean = norm._mean.clone()
+    dst_var = norm._var.clone()
+    dst_std = norm._std.clone()
+    if src_in != dst_in:
+        # Sensible neutral defaults for appended height_scan channels until warmup stats populate them.
+        dst_mean.fill_(0.2)
+        dst_var.fill_(0.04)
+        dst_std.fill_(0.2)
+    s_mean = src_norm['_mean'].to(device=dst_mean.device, dtype=dst_mean.dtype)
+    s_var = src_norm['_var'].to(device=dst_var.device, dtype=dst_var.dtype)
+    s_std = src_norm['_std'].to(device=dst_std.device, dtype=dst_std.dtype)
+    for f in range(history_length):
+        dst_mean[:, f * dst_frame : f * dst_frame + src_frame] = s_mean[:, f * src_frame : (f + 1) * src_frame]
+        dst_var[:, f * dst_frame : f * dst_frame + src_frame] = s_var[:, f * src_frame : (f + 1) * src_frame]
+        dst_std[:, f * dst_frame : f * dst_frame + src_frame] = s_std[:, f * src_frame : (f + 1) * src_frame]
+    norm._mean.copy_(dst_mean)
+    norm._var.copy_(dst_var)
+    norm._std.copy_(dst_std)
+    norm.count.fill_(min(int(src_norm.get('count', warm_count)), int(warm_count)))
+    return src_frame, dst_frame

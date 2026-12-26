@@ -74,11 +74,14 @@ class TaskWorldModel(WorldModel):
         return dict(super().architecture(), frame_dim=self.frame_dim, history_length=self.history_length)
 
 
-def task_rollout_loss(model, window, return_groups=False):
+def task_rollout_loss(model, window, return_groups=False, scan_start=None, aux_weight=1.0):
     """Eight-step physics loss plus supervised observation/reward/survival heads.
 
     Observation targets at episode boundaries are excluded. Rewards and terminal
     flags remain valid on the terminal transition; truncation is not a death.
+    When ``scan_start`` is provided (hybrid analytic AMP-Rough mode), only the
+    exteroceptive ``height_scan`` slice is supervised with weight ``aux_weight``
+    so unused black-box heads do not starve the physics trunk of capacity.
     """
     state = window['state'][:, 0]
     targets = contact_targets(window)
@@ -107,14 +110,21 @@ def task_rollout_loss(model, window, return_groups=False):
     p = (per_sample * weight).mean()
     c = (nn.functional.binary_cross_entropy_with_logits(
         pred_logits, targets, reduction='none').mean(-1) * weight).mean()
-    obs_error = ((pred_frames - window['next_task/observation_history'][:, :, -1]) / model.frame_norm.std()).square().mean(-1)
     observation_valid = (~(window['terminated'] | window['truncated'])).float() * weight
-    obs_loss = ((obs_error * observation_valid).sum(dim=0) / observation_valid.sum(dim=0).clamp_min(1.0)).mean()
-    reward_error = ((pred_rewards - window['reward']) / model.reward_norm.std()[0]).square()
-    death_loss = nn.functional.binary_cross_entropy_with_logits(pred_deaths, window['terminated'].float(), reduction='none')
-    counter_error = ((pred_counters - window['next_task/recovery_counter']) / 250.0).square()
-    a = obs_loss + ((reward_error + death_loss + counter_error) * weight).mean()
-    total = p + 0.1 * c + a
+    if scan_start is not None:
+        obs_error = (
+            (pred_frames[..., scan_start:] - window['next_task/observation_history'][:, :, -1, scan_start:])
+            / model.frame_norm.std()[scan_start:]
+        ).square().mean(-1)
+        a = ((obs_error * observation_valid).sum(dim=0) / observation_valid.sum(dim=0).clamp_min(1.0)).mean()
+    else:
+        obs_error = ((pred_frames - window['next_task/observation_history'][:, :, -1]) / model.frame_norm.std()).square().mean(-1)
+        obs_loss = ((obs_error * observation_valid).sum(dim=0) / observation_valid.sum(dim=0).clamp_min(1.0)).mean()
+        reward_error = ((pred_rewards - window['reward']) / model.reward_norm.std()[0]).square()
+        death_loss = nn.functional.binary_cross_entropy_with_logits(pred_deaths, window['terminated'].float(), reduction='none')
+        counter_error = ((pred_counters - window['next_task/recovery_counter']) / 250.0).square()
+        a = obs_loss + ((reward_error + death_loss + counter_error) * weight).mean()
+    total = p + 0.1 * c + aux_weight * a
     if return_groups:
         stats = torch.cat((p.unsqueeze(0), a.unsqueeze(0), group_mse)).detach()
         return total, stats
@@ -171,9 +181,13 @@ class TaskImagination:
         self.style_reward = torch.compile(self._style_reward, fullgraph=True, mode=compile_mode) if compile and amp is not None else self._style_reward
 
     def _wm_loss(self, window):
+        if self.analytic_heads is not None:
+            return task_rollout_loss(self.wm, window, scan_start=self.proprio_dim, aux_weight=0.1)
         return task_rollout_loss(self.wm, window)
 
     def _wm_loss_and_stats(self, window):
+        if self.analytic_heads is not None:
+            return task_rollout_loss(self.wm, window, return_groups=True, scan_start=self.proprio_dim, aux_weight=0.1)
         return task_rollout_loss(self.wm, window, return_groups=True)
 
     def value_input(self, state, previous, context):
@@ -221,15 +235,25 @@ class TaskImagination:
             stack(values_c), stack(rewards_c), stack(conts_c), stack(actions_c), stack(states_c),
         )
 
-    def _analytic_step(self, state, history, previous, physics_context, task, rand_u, context):
+    def _analytic_step(self, state, history, previous, physics_context, terrain_z, task, rand_u, context):
         command = self.analytic_heads.command(state, task)
         with torch.autocast('cuda', dtype=torch.bfloat16) if self.precision == 'bf16' else nullcontext():
             action = self.actor(self.normalizer(history.flatten(1))).float()
         ns, contact, frame, _, _, _ = self.wm.predict(state, action, context)
-        pred_scan = frame[:, self.proprio_dim:].clamp(0.0, 1.0)
-        scan_h = pred_scan[:, self.scan_center_idx].mean(dim=-1) * self.scan_max_distance
-        terrain_z = (ns[:, 2] - scan_h).detach()
-        rel_height = ns[:, 2] - terrain_z
+        pred_scan_raw = frame[:, self.proprio_dim:]
+        pred_scan_center = pred_scan_raw[:, self.scan_center_idx].mean(dim=-1, keepdim=True)
+        # Anchor terrain elevation to true initial ground height; allow terrain_z to evolve
+        # only proportional to horizontal travel speed so in-place recovery never suffers
+        # from stale height_scan predictions suppressing rel_height.
+        pred_terrain_z = (ns[:, 2] - pred_scan_center.squeeze(-1) * self.scan_max_distance).detach()
+        v_xy = ns[:, 7:9].norm(dim=-1).detach()
+        max_dz = v_xy * self.analytic_heads.dt * 0.8
+        next_terrain_z = terrain_z + (pred_terrain_z - terrain_z).clamp(-max_dz, max_dz)
+        rel_height = ns[:, 2] - next_terrain_z
+        # Preserve predicted 3D terrain relief while locking vertical clearance to rel_height.
+        pred_scan = (
+            pred_scan_raw - pred_scan_center + (rel_height / self.scan_max_distance).unsqueeze(-1)
+        ).clamp(0.0, 1.0)
         next_task, delayed, _, timeout, cont = self.analytic_heads.advance(ns, task, rel_height=rel_height)
         next_command = self.analytic_heads.command(ns, next_task)
         if self._pass_obs_context:
@@ -240,9 +264,9 @@ class TaskImagination:
             next_proprio = self.analytic_heads.noisy_observation(ns, action, next_command, rand_u=rand_u)
         next_frame = torch.cat((next_proprio, pred_scan), dim=-1)
         history = torch.cat((history[:, 1:], next_frame[:, None]), dim=1)
-        return ns, history, action, next_task, command, delayed, timeout, cont, contact, rel_height
+        return ns, history, action, next_terrain_z, next_task, command, delayed, timeout, cont, contact, rel_height
 
-    def _run_analytic_chunk(self, state, history, previous, physics_context, rand_u_chunk, *task_vals):
+    def _run_analytic_chunk(self, state, history, previous, physics_context, terrain_z, rand_u_chunk, *task_vals):
         task = dict(zip(TASK_KEYS, task_vals, strict=True))
         values_c, states_c, actions_c, prevs_c, commands_c = [], [], [], [], []
         modes_c, timeouts_c, conts_c, contacts_c, rel_h_c = [], [], [], [], []
@@ -250,8 +274,8 @@ class TaskImagination:
             context = task_context(physics_context, history, task, self.heads.max_episode_steps)
             with torch.no_grad():
                 values_c.append(self.value_input(state, previous, context))
-            ns, history, action, next_task, command, delayed, timeout, cont, contact, rel_h = self.analytic_step(
-                state, history, previous, physics_context, task, rand_u_chunk[t], context
+            ns, history, action, terrain_z, next_task, command, delayed, timeout, cont, contact, rel_h = self.analytic_step(
+                state, history, previous, physics_context, terrain_z, task, rand_u_chunk[t], context
             )
             states_c.append(ns); actions_c.append(action); prevs_c.append(previous); commands_c.append(command)
             modes_c.append(delayed); timeouts_c.append(timeout); conts_c.append(cont)
@@ -259,7 +283,7 @@ class TaskImagination:
             state, previous, task = ns, action, next_task
         stack = torch.stack
         return (
-            state, history, previous, *(task[k] for k in TASK_KEYS),
+            state, history, previous, terrain_z, *(task[k] for k in TASK_KEYS),
             stack(values_c), stack(states_c), stack(actions_c), stack(prevs_c), stack(commands_c),
             stack(modes_c), stack(timeouts_c), stack(conts_c), stack(contacts_c), stack(rel_h_c),
         )
@@ -302,20 +326,22 @@ class TaskImagination:
         cat = lambda xs: xs[0] if len(xs) == 1 else torch.cat(xs, dim=0)
 
         if self.analytic_heads is not None:
+            init_scan_h = history[:, -1, self.proprio_dim:][:, self.scan_center_idx].mean(dim=-1) * self.scan_max_distance
+            terrain_z = (state[:, 2] - init_scan_h).detach()
             rand_u = torch.rand((self.horizon, len(state), self.proprio_dim), device=state.device, dtype=state.dtype)
             values_chunks, actions_chunks, prevs_chunks, commands_chunks = [], [], [], []
             modes_chunks, timeouts_chunks, conts_chunks, contacts_chunks, rel_h_chunks = [], [], [], [], []
             states_chunks = [state[None]]
             for s in range(0, self.horizon, self.chunk_size):
                 e = min(s + self.chunk_size, self.horizon)
-                args = (state, history, previous, physics_context, rand_u[s:e], *(task[k] for k in TASK_KEYS))
+                args = (state, history, previous, physics_context, terrain_z, rand_u[s:e], *(task[k] for k in TASK_KEYS))
                 if self.activation_checkpointing and torch.is_grad_enabled():
                     out = checkpoint(self.analytic_chunk_fn, *args, use_reentrant=False, preserve_rng_state=False)
                 else:
                     out = self.analytic_chunk_fn(*args)
-                state, history, previous = out[0], out[1], out[2]
-                task = dict(zip(TASK_KEYS, out[3:3 + n_task], strict=True))
-                off = 3 + n_task
+                state, history, previous, terrain_z = out[0], out[1], out[2], out[3]
+                task = dict(zip(TASK_KEYS, out[4:4 + n_task], strict=True))
+                off = 4 + n_task
                 values_chunks.append(out[off])
                 states_chunks.append(out[off + 1])
                 actions_chunks.append(out[off + 2])

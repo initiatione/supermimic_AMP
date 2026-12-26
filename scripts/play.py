@@ -1,8 +1,9 @@
 """Preview WMRL policies or dummy agents in MuJoCo."""
 
+import math
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -10,11 +11,27 @@ import torch
 import tyro
 
 from mjlab.envs import ManagerBasedRlEnv
+from mjlab.envs import mdp as envs_mdp
+from mjlab.managers.event_manager import EventTermCfg
 from mjlab.rl import RslRlVecEnvWrapper
 from mjlab.tasks.registry import list_tasks, load_env_cfg, load_rl_cfg
+from mjlab.tasks.velocity.mdp import UniformVelocityCommandCfg
 from mjlab.utils.torch import configure_torch_backends
 from mjlab.utils.wrappers import VideoRecorder
 from mjlab.viewer import NativeMujocoViewer, ViserPlayViewer
+
+
+_TERRAIN_PRESETS: dict[str, tuple[str, ...]] = {
+  "stairs_up": ("pyramid_stairs_inv",),
+  "stairs_down": ("pyramid_stairs",),
+  "stairs": ("pyramid_stairs_inv", "pyramid_stairs"),
+  "slope_up": ("hf_pyramid_slope_inv",),
+  "slope_down": ("hf_pyramid_slope",),
+  "slope": ("hf_pyramid_slope_inv", "hf_pyramid_slope"),
+  "rough": ("random_rough",),
+  "wave": ("wave_terrain",),
+  "flat": ("flat",),
+}
 
 
 @dataclass(frozen=True)
@@ -30,6 +47,114 @@ class PlayConfig:
   viewer: Literal["auto", "native", "viser"] = "auto"
   no_terminations: bool = False
   """Disable all termination conditions when previewing motions."""
+  terrain: Literal[
+    "all", "stairs_up", "stairs_down", "stairs",
+    "slope_up", "slope_down", "slope", "rough", "wave", "flat",
+  ] = "all"
+  """Filter rough terrain generator to a single terrain type (e.g. stairs_up)."""
+  difficulty: float | None = None
+  """Optional fixed terrain difficulty in [0.0, 1.0] (e.g. 0.5 or 1.0)."""
+  command: str | None = None
+  """Optional fixed velocity command 'vx,vy,wz' (e.g. '0.8,0,0'), disabling random resampling."""
+  heading_deg: float | None = None
+  """Optional closed-loop target heading in degrees (e.g. 0.0 for +X); enables heading_command P-control for wz."""
+  heading_kp: float = 1.0
+  """Proportional gain for closed-loop heading control when --heading-deg is set."""
+  start_mode: Literal["default", "standing", "recovery"] = "default"
+  """Reset pose mode: default (task play cfg), standing (upright facing +X), or recovery (fallen)."""
+
+
+def _apply_play_overrides(env_cfg, cfg: PlayConfig) -> None:
+  if cfg.terrain != "all":
+    terrain = env_cfg.scene.terrain
+    tg = terrain.terrain_generator if terrain is not None else None
+    if tg is None or not tg.sub_terrains:
+      raise ValueError(f"--terrain={cfg.terrain} requires a Rough task with a terrain_generator")
+    wanted = _TERRAIN_PRESETS[cfg.terrain]
+    selected = {}
+    for name in wanted:
+      if name in tg.sub_terrains:
+        sub = replace(tg.sub_terrains[name], proportion=1.0 / len(wanted))
+        if hasattr(sub, "platform_width") and sub.platform_width > 2.0:
+          sub = replace(sub, platform_width=2.0)
+        if hasattr(sub, "border_width") and sub.border_width > 0.25:
+          sub = replace(sub, border_width=0.25)
+        selected[name] = sub
+    if not selected:
+      raise ValueError(
+        f"Terrain preset {cfg.terrain!r} ({wanted}) not found in sub_terrains={list(tg.sub_terrains)}"
+      )
+    tg.sub_terrains = selected
+    print(f"[INFO]: Filtered terrain to {cfg.terrain}: {list(selected)}", flush=True)
+
+  if cfg.difficulty is not None:
+    if not (0.0 <= cfg.difficulty <= 1.0):
+      raise ValueError(f"--difficulty must be in [0.0, 1.0], got {cfg.difficulty}")
+    terrain = env_cfg.scene.terrain
+    tg = terrain.terrain_generator if terrain is not None else None
+    if tg is not None:
+      tg.difficulty_range = (cfg.difficulty, cfg.difficulty)
+      print(f"[INFO]: Fixed terrain difficulty = {cfg.difficulty:.2f}", flush=True)
+
+  if (cfg.command is not None or cfg.heading_deg is not None) and "twist" in env_cfg.commands:
+    twist = env_cfg.commands["twist"]
+    if isinstance(twist, UniformVelocityCommandCfg):
+      if cfg.command is not None:
+        if isinstance(cfg.command, str):
+          raw = cfg.command.strip("()[] ").replace(",", " ").split()
+          if len(raw) != 3:
+            raise ValueError(f"--command expects 3 numbers 'vx,vy,wz', got {cfg.command!r}")
+          vx, vy, wz = (float(x) for x in raw)
+        else:
+          vx, vy, wz = (float(x) for x in cfg.command)
+        twist.resampling_time_range = (1e9, 1e9)
+        twist.rel_standing_envs = 0.0
+        twist.ranges.lin_vel_x = (vx, vx)
+        twist.ranges.lin_vel_y = (vy, vy)
+        if cfg.heading_deg is None:
+          twist.rel_heading_envs = 0.0
+          twist.heading_command = False
+          twist.ranges.heading = None
+          twist.ranges.ang_vel_z = (wz, wz)
+          print(f"[INFO]: Fixed velocity command = ({vx:+.2f}, {vy:+.2f}, {wz:+.2f})", flush=True)
+        else:
+          print(f"[INFO]: Fixed linear velocity = ({vx:+.2f}, {vy:+.2f}) with closed-loop heading", flush=True)
+      if cfg.heading_deg is not None:
+        heading_rad = math.radians(cfg.heading_deg)
+        twist.resampling_time_range = (1e9, 1e9)
+        twist.rel_standing_envs = 0.0
+        twist.heading_command = True
+        twist.rel_heading_envs = 1.0
+        twist.heading_control_stiffness = float(cfg.heading_kp)
+        twist.ranges.heading = (heading_rad, heading_rad)
+        if twist.ranges.ang_vel_z[0] >= 0.0 or twist.ranges.ang_vel_z[1] <= 0.0:
+          twist.ranges.ang_vel_z = (-1.0, 1.0)
+        print(
+          f"[INFO]: Closed-loop heading locked to {cfg.heading_deg:+.1f} deg "
+          f"(kp={cfg.heading_kp:.2f}, wz_clip={twist.ranges.ang_vel_z})",
+          flush=True,
+        )
+
+  if cfg.start_mode == "standing":
+    if "init_motion_loader" in env_cfg.events:
+      env_cfg.events["init_motion_loader"].params["delay_reset_env_ratio"] = 0.0
+    if "reset_from_motion" in env_cfg.events:
+      env_cfg.events.pop("reset_from_motion")
+      env_cfg.events["reset_base"] = EventTermCfg(
+        func=envs_mdp.reset_root_state_uniform,
+        mode="reset",
+        params={"pose_range": {}, "velocity_range": {}},
+      )
+      env_cfg.events["reset_joints"] = EventTermCfg(
+        func=envs_mdp.reset_joints_by_offset,
+        mode="reset",
+        params={"position_range": (0.0, 0.0), "velocity_range": (0.0, 0.0)},
+      )
+    print("[INFO]: Start mode = standing (upright at tile center facing +X)", flush=True)
+  elif cfg.start_mode == "recovery":
+    if "init_motion_loader" in env_cfg.events:
+      env_cfg.events["init_motion_loader"].params["delay_reset_env_ratio"] = 1.0
+    print("[INFO]: Start mode = recovery (fallen pose reset)", flush=True)
 
 
 def run_play(task_id: str, cfg: PlayConfig):
@@ -39,6 +164,7 @@ def run_play(task_id: str, cfg: PlayConfig):
 
   env_cfg = load_env_cfg(task_id, play=True)
   agent_cfg = load_rl_cfg(task_id)
+  _apply_play_overrides(env_cfg, cfg)
 
   DUMMY_MODE = cfg.agent in {"zero", "random"}
   TRAINED_MODE = not DUMMY_MODE
@@ -65,6 +191,8 @@ def run_play(task_id: str, cfg: PlayConfig):
 
   if cfg.num_envs is not None:
     env_cfg.scene.num_envs = cfg.num_envs
+  if env_cfg.sim.nconmax is not None and env_cfg.scene.num_envs <= 16:
+    env_cfg.sim.nconmax = max(env_cfg.sim.nconmax, 256)
   if cfg.video_height is not None:
     env_cfg.viewer.height = cfg.video_height
   if cfg.video_width is not None:

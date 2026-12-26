@@ -158,7 +158,6 @@ class DiscriminatorUpdates:
         self._loss_fn = self._loss_fn_impl
         if compile and is_cuda:
             self._extract_pair_features = torch.compile(self._extract_pair_features_impl, mode=compile_mode)
-            self._loss_fn = torch.compile(self._loss_fn_impl, mode=compile_mode)
 
     def _extract_pair_features_impl(self, state, next_state):
         return self.features(torch.cat((state, next_state), dim=0)).chunk(2, dim=0)
