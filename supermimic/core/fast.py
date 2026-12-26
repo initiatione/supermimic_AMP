@@ -4,7 +4,7 @@ import torch
 from torch.utils.checkpoint import checkpoint
 from .p4 import TASK_KEYS,value_input
 from .state import unpack
-from .imagination import survival_weights
+from .imagination import survival_weights, actor_extras
 from .world_model import rollout_loss
 from .normalization import TensorAMPNormalizer
 from supermimic.mdp.amp import body_features
@@ -13,10 +13,11 @@ from supermimic.mdp.amp import body_features
 class FastP4:
     def __init__(self,wm,actor,normalizer,critic,heads,amp,features,
                  compile=False,precision='fp32',horizon=32,gamma=.99,v_max=None,
-                 compile_mode='default',activation_checkpointing=False,chunk_size=8,compile_chunk=1,graph_safe=False):
+                 compile_mode='default',activation_checkpointing=False,chunk_size=8,compile_chunk=1,graph_safe=False, clearance=None, screen=False):
         self.wm,self.actor,self.normalizer,self.critic=wm,actor,normalizer,critic
         self.heads,self.amp,self.features=heads,amp,features
         self.precision,self.horizon,self.gamma,self.v_max=precision,horizon,gamma,v_max
+        self.clearance, self.screen = clearance, screen
         self.compile_mode=compile_mode
         self.activation_checkpointing=bool(activation_checkpointing)
         self.graph_safe=graph_safe
@@ -89,7 +90,8 @@ class FastP4:
         # Geometry remains FP32 even when MLP matmuls use BF16.
         with self.autocast():
             reward,score=self.amp.reward(flat(feature[:-1]),flat(feature[1:]),self.heads.dt*sum(terms.values()))
-        return reward.float().reshape(h,b),score.float().reshape(h,b)
+        cost = None if self.clearance is None else self.clearance(next_fk, flat(delayed)).reshape(h, b)
+        return reward.float().reshape(h, b), score.float().reshape(h, b), cost
 
     def _wm_loss(self,window):
         return rollout_loss(self.wm,window)
@@ -125,7 +127,7 @@ class FastP4:
         cat=lambda xs: xs[0] if len(xs)==1 else torch.cat(xs,dim=0)
         states=cat(states_chunks);actions=cat(actions_chunks);prevs=cat(prevs_chunks);commands=cat(commands_chunks)
         modes=cat(modes_chunks);timeouts=cat(timeouts_chunks);continuations=cat(conts_chunks);contacts=cat(contacts_chunks)
-        rewards,scores=self.reward(states,actions,prevs,commands,modes,timeouts,continuations,contacts)
+        rewards, scores, cost = self.reward(states,actions,prevs,commands,modes,timeouts,continuations,contacts)
         alive=survival_weights(continuations,self.graph_safe)
         weights=torch.cat((torch.ones_like(alive[:1]),alive[:-1]),0)
         discounts=self.gamma**torch.arange(self.horizon,device=state.device,dtype=state.dtype)[:,None]
@@ -141,7 +143,10 @@ class FastP4:
         if self.v_max is not None:
             value=value.clamp(max=self.v_max)
         bootstrap=self.gamma**self.horizon*alive[-1]*value
-        return {'objective':(total+bootstrap).mean(),'task_return':total.mean(),
+        objective = total + bootstrap
+        objective, extra = actor_extras(
+            objective, discounts, weights, cost, self.screen, continuations, modes, timeouts)
+        return {**extra, 'objective':objective.mean(),'task_return':total.mean(),
                 'critic_inputs':x,'rewards':rewards,'continuations':continuations,
                 'imagined_actions':actions.detach(),
                 'recovery_mode_fraction':modes.float().mean(),'style_score':scores.mean()}

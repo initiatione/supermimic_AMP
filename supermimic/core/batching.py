@@ -66,6 +66,13 @@ def accumulate_imagination(engine, starts, actor, microbatch, backward=True, *, 
                 if start == 0:
                     out[key] = part.new_empty((part.shape[0], batch, *part.shape[2:]))
                 out[key][:, start:end].copy_(part)
+        if 'scene_risk' in result:
+            if start == 0:
+                out['scene_risk'] = result['scene_risk'].new_empty(batch)
+            out['scene_risk'][start:end].copy_(result['scene_risk'])
+        if 'clearance_cost' in result:
+            cost = result['clearance_cost'] * ((end - start) / batch)
+            out['clearance_cost'] = cost if start == 0 else out['clearance_cost'] + cost
         for key in ('objective', 'task_return', 'recovery_mode_fraction', 'style_score'):
             term = result[key].detach() * (end - start)
             out[key] = term if start == 0 else out[key] + term

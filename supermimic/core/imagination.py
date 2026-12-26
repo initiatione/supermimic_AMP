@@ -151,3 +151,16 @@ def survival_weights(continuations, graph_safe=False):
         product = product * step
         prefix.append(product)
     return torch.stack(prefix)
+
+
+def actor_extras(objective, discounts, weights, cost, screen, cont, modes, timeouts):
+    """Keep the clearance gradient local to the actor, independent of survival incentives."""
+    extra = {}
+    if cost is not None:
+        penalty = (discounts * weights.detach() * cost).sum(0)
+        objective = objective - penalty
+        extra['clearance_cost'] = penalty.detach().mean()
+    if screen:
+        from .scenario import imagined_risk
+        extra['scene_risk'] = imagined_risk(cont, modes, timeouts)
+    return objective, extra

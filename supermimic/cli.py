@@ -58,6 +58,12 @@ class SuperMimicConfig:
     resume_refill_steps: int = 32
     init_policy: str | None = None
     actor_warmup_updates: int = 0
+    clearance_weight: float | None = None
+    clearance_margin: float | None = None
+    clearance_recovery_scale: float | None = None
+    review_share: float | None = None
+    wm_switch_update: int | None = None
+    wm_late_batches: int | None = None
     evaluate: bool = False
     bootstrap_only: bool = False
     seconds: int = 20
@@ -151,7 +157,8 @@ def build_arguments(task_id,cfg,log_dir,device):
             'critic_minibatches':agent.algorithm.num_mini_batches,'gamma':agent.algorithm.gamma,
             'gae_lambda':agent.algorithm.lam}
     values.update({k:v for k,v in asdict(sm).items() if k in ('wm_batch_size','buffer_steps','warmup_steps','horizon','wm_batches','wm_pretrain_updates','wm_width','exploration_initial','wm_microbatch','lr_decay_updates','discriminator_lr','compile_mode','compile_chunk','actor_warmup_updates')})
-    for opt_key in ('batch_size', 'actor_microbatch', 'exploration_final', 'exploration_decay_updates',
+    for opt_key in ('clearance_weight', 'clearance_margin', 'clearance_recovery_scale',
+                    'review_share', 'wm_switch_update', 'wm_late_batches', 'batch_size', 'actor_microbatch', 'exploration_final', 'exploration_decay_updates',
                     'holdout_fraction', 'critic_value_clamp', 'actor_hidden_dims'):
         opt_val = getattr(sm, opt_key)
         if opt_val is not None:

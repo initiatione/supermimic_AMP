@@ -28,7 +28,9 @@ from supermimic.core.bootstrap import fit_initial_statistics, pretrain, explorat
 from supermimic.core.logging import progress
 from supermimic.core.batching import world_model_update, accumulate_imagination, learning_rate
 
-DEFAULTS={'num_envs':4090,'batch_size':4096,'wm_batch_size':2048,'buffer_steps':256,'warmup_steps':64,
+DEFAULTS={'clearance_weight':0., 'clearance_margin':0.03, 'clearance_recovery_scale':0.25,
+          'review_share':0., 'wm_switch_update':0, 'wm_late_batches':4,
+          'num_envs':4090,'batch_size':4096,'wm_batch_size':2048,'buffer_steps':256,'warmup_steps':64,
           'horizon':32,'utd':.4,'wm_batches':10,'critic_epochs':5,'critic_minibatches':4,
           'wm_pretrain_updates':500,'wm_width':2048,'exploration_initial':.1,'exploration_final':.01,'exploration_decay_updates':10000,
           'holdout_fraction':0.0,
@@ -96,6 +98,13 @@ def arguments(argv=None):
     previous_task=checkpoint['config'].get('task_id','Unitree-G1-AMP-Flat') if checkpoint else 'Unitree-G1-AMP-Flat'
     if checkpoint and a.task is not None and a.task!=previous_task:p.error('Resume task mismatch')
     a.task=a.task or previous_task
+    if not (0 <= a.review_share < 1 and 0 <= a.clearance_recovery_scale <= 1
+            and 0 <= a.clearance_weight < float('inf') and 0 < a.clearance_margin < float('inf')):
+        p.error('Check review share [0,1), recovery scale [0,1], weight >= 0 and margin > 0')
+    if (a.review_share or a.clearance_weight) and '-AMP-' not in a.task:
+        p.error('Leg clearance and scenario review require an AMP task')
+    if a.wm_switch_update < 0 or a.wm_late_batches < 1:
+        p.error('WM switch update must be nonnegative and late batches positive')
     if a.evaluate and a.task not in ('Unitree-G1-AMP-Flat', 'EngineAI-T800-AMP-Flat'):p.error('Fixed recovery evaluation supports AMP Flat only')
     if a.test_seeds is None:a.test_seeds=[a.seed]
     if a.precision not in ('fp32','tf32','bf16'):p.error('precision: fp32, tf32 or bf16')
@@ -205,6 +214,8 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
         experts=features.experts(motion_dir,a.device,heads.dt) if use_amp else None
         model_class=TaskWorldModel if learned_task else WorldModel
         allowed_keys=(set(getattr(model_class,'replay_keys',DYNAMICS_KEYS))|set(START_KEYS)) if a.slim_replay else None
+        if a.review_share and allowed_keys is not None:
+            allowed_keys.add('task/scene')
         if resume:
             wm=model_class(**ck['architecture']).to(a.device);wm.load_state_dict(ck['world_model'])
             replay=(SequenceReplay.from_state_dict(ck['replay'],a.device) if 'replay' in ck
@@ -228,6 +239,12 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
         collector=OnlineCollection(env,policy,norm,replay,action_noise=exploration_std(
             start_update,a.exploration_initial,a.exploration_final,a.exploration_decay_updates),
             statistics_ids=train_ids,context_mode=a.context_mode,return_sampler=active_sampler)
+        review = None
+        if a.review_share:
+            from supermimic.core.scenario import ScenarioReview
+            review = collector.review = ScenarioReview(env, train_ids, a.review_share)
+            if resume:
+                review.stats.copy_(ck['scenario_stats'])
         if hasattr(heads,'bind_context'):
             heads.bind_context(collector.collector.sim_context,context_mode=a.context_mode)
         print(f'[SuperMimic] Collecting initial replay: {a.num_envs} envs (train={len(train_ids)}, holdout={len(holdout)}); '
@@ -302,6 +319,18 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
             config['task_model'] = 'analytic proprioception/reward/termination and learned terrain scan'
             (a.output/'config.json').write_text(json.dumps(config,indent=2))
             print(f'[SuperMimic] Hybrid AMP-Rough imagination enabled: analytic proprio/rewards + learned height_scan ({len(center_idx)} center rays)',flush=True)
+        if a.clearance_weight or review is not None:
+            if learned_task and 'analytic_heads' not in engine_extra:
+                raise ValueError('AMP Rough review and clearance need analytic terrain heads')
+            engine_extra['screen'] = review is not None
+        if a.clearance_weight:
+            from supermimic.mdp.clearance import LegClearance
+            recovery = engine_extra.get('analytic_heads', heads)
+            bodies = recovery.kin.body_ids
+            feet = [bodies[i] for i, _ in recovery.feet]
+            engine_extra['clearance'] = LegClearance(
+                env.sim.mj_model, bodies, feet, env.device, a.clearance_margin,
+                a.clearance_weight * recovery.dt, a.clearance_recovery_scale)
         engine=engine_class(wm,policy.actor,norm,critic,heads,amp,features,
                             compile=a.compile,precision=a.precision,horizon=a.horizon,gamma=a.gamma,
                             v_max=v_max,compile_mode=a.compile_mode,
@@ -360,6 +389,8 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                      'training_wall_seconds':prior_wall+time.perf_counter()-start_time,
                      'compatibility_env_signature':env_signature,
                      'sources':{}}
+            if review is not None:
+                payload['scenario_stats'] = review.stats.clone()
             primary=a.output/f'{a.checkpoint_prefix}_{step}.pt'
             checkpointer.save(payload,primary,a.output/'last.pt')
             mode='queued async' if a.async_checkpoint else 'saved'
@@ -434,6 +465,7 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
             print(f'[SuperMimic] Freezing actor for {a.actor_warmup_updates} updates (steps {start_update+1}..{freeze_until}) to warm up critic & world model.',flush=True)
         for step in range(start_update+1,a.updates+1):
             freeze_actor=(step<=freeze_until)
+            wm_batches = a.wm_late_batches if a.wm_switch_update and step >= a.wm_switch_update else a.wm_batches
             rate=learning_rate(a.actor_lr,step-1,a.lr_decay_updates)
             wm_rate=learning_rate(2e-4,step-1,a.lr_decay_updates)
             set_lr(opt_actor,rate)
@@ -448,12 +480,12 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 e6=torch.cuda.Event(enable_timing=True);e7=torch.cuda.Event(enable_timing=True)
                 e0.record()
                 collector.collect(collect_steps,step-1);e1.record()
-                windows=replay.sample_prefix_batches(a.wm_batches,a.wm_batch_size,8,train_ids,wm_keys);e2.record()
+                windows=replay.sample_prefix_batches(wm_batches,a.wm_batch_size,8,train_ids,wm_keys);e2.record()
                 wm_loss,wm_stats=run_wm(windows)
                 del windows  # release the full gather before actor allocation
                 e3.record()
                 metrics=discriminator.update(replay,train_ids,min(a.batch_size,a.wm_batch_size),return_tensors=True) if use_amp else {};e4.record()
-                starts=sample_starts(replay,train_ids,heads,a.batch_size,a.horizon);e5.record()
+                starts=sample_starts(replay,train_ids,heads,a.batch_size,a.horizon,review);e5.record()
                 rollout,grad = _run_actor(starts, True) if freeze_actor else run_actor(starts)
                 e6.record()
                 critic_out = train_critic(rollout)
@@ -463,7 +495,7 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 if a.cuda_graphs:
                     # The captured outputs are overwritten on the next replay.
                     policy_out={k:v.clone() for k,v in policy_out.items()}
-                del rollout, starts
+
                 if (a.cuda_graphs and not released_warmup and run_actor.captured
                         and run_critic.captured and wm_step.captured):
                     # Return transient gather and warmup blocks to Warp once.
@@ -472,10 +504,10 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 timing_events.append((e0,e1,e2,e3,e4,e5,e6,e7))
             else:
                 t0=time.perf_counter();collector.collect(collect_steps,step-1)
-                t1=time.perf_counter();windows=replay.sample_prefix_batches(a.wm_batches,a.wm_batch_size,8,train_ids,wm_keys)
+                t1=time.perf_counter();windows=replay.sample_prefix_batches(wm_batches,a.wm_batch_size,8,train_ids,wm_keys)
                 t2=time.perf_counter();wm_loss,wm_stats=run_wm(windows)
                 t3=time.perf_counter();metrics=discriminator.update(replay,train_ids,min(a.batch_size,a.wm_batch_size),return_tensors=True) if use_amp else {}
-                t4=time.perf_counter();starts=sample_starts(replay,train_ids,heads,a.batch_size,a.horizon)
+                t4=time.perf_counter();starts=sample_starts(replay,train_ids,heads,a.batch_size,a.horizon,review)
                 t5=time.perf_counter()
                 rollout,grad=_run_actor(starts,freeze_actor=freeze_actor);t6=time.perf_counter()
                 critic_out=train_critic(rollout);t7=time.perf_counter()
@@ -484,6 +516,11 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                                 recovery_mode_fraction=rollout['recovery_mode_fraction'].detach(),
                                 **critic_out)
                 timing_events.append((t0,t1,t2,t3,t4,t5,t6,t7))
+            if review is not None:
+                metrics.update(review.screen(starts['task/scene'][:, 0], rollout['scene_risk']))
+            if a.clearance_weight:
+                metrics['clearance_cost'] = rollout['clearance_cost'].clone()
+            del rollout, starts
             if not freeze_actor:
                 actor_updates+=1
             if freeze_until>0 and step==freeze_until:
@@ -534,7 +571,7 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 latest_metrics={'update':step,**dict(zip(keys,values)),'interval_seconds':elapsed,
                                 'updates_per_second':(step-last_log_update)/elapsed,'collection_steps':collector.total_steps,
                                 'transitions':collector.total_steps*a.num_envs,'first_interval_includes_compile':bool(a.compile and last_log_update==start_update),
-                                'interval_updates':step-last_log_update,'elapsed_seconds':prior_wall+time.perf_counter()-start_time,
+                                'wm_batches':wm_batches,'interval_updates':step-last_log_update,'elapsed_seconds':prior_wall+time.perf_counter()-start_time,
                                 'eta_seconds':(a.updates-step)*elapsed/(step-last_log_update),
                                 'transitions_per_second':(collector.total_steps-last_collection_steps)*a.num_envs/elapsed,
                                 'critic_loss_peak':float(matrix[:,keys.index('critic_loss')].amax()),

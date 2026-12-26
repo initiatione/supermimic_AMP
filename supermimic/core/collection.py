@@ -14,6 +14,7 @@ class OnlineCollection:
         self.total_steps = 0
         self.statistics_ids = statistics_ids
         self.return_sampler = return_sampler
+        self.review = None
         if statistics_ids is None:
             self._all_stats = False
             self._stats_idx = None
@@ -70,7 +71,11 @@ class OnlineCollection:
                           self.policy.act_inference(self.normalizer(obs)))
             if self.action_noise > 0.0:
                 action = action + self.action_noise * torch.randn_like(action)
+            if self.review is not None:
+                terrain = self.review.terrain_bin()
             transition = self.collector.step(action)
+            if self.review is not None:
+                self.review.observe(terrain, transition)
             if self.return_sampler is not None:
                 self.return_sampler.observe_step(transition.reward, transition.terminated, transition.truncated)
             packed = pack(transition.state), pack(transition.next_state)

@@ -13,7 +13,7 @@ from torch.utils.checkpoint import checkpoint
 
 from .world_model import WorldModel, DYNAMICS_KEYS, contact_targets
 from .normalization import RunningNorm
-from .imagination import survival_weights
+from .imagination import survival_weights, actor_extras
 from .state import delta, integrate, unpack
 from .p4 import TASK_KEYS
 from supermimic.mdp.recovery import RecoveryHeads
@@ -148,7 +148,7 @@ class TaskImagination:
     def __init__(self, wm, actor, normalizer, critic, heads, amp=None, features=None,
                  compile=False, precision='bf16', horizon=32, gamma=.99, v_max=None,
                  compile_mode='default', activation_checkpointing=False, chunk_size=8,
-                 analytic_heads=None, scan_max_distance=5.0, scan_center_idx=None, compile_chunk=1, graph_safe=False):
+                 analytic_heads=None, scan_max_distance=5.0, scan_center_idx=None, compile_chunk=1, graph_safe=False, clearance=None, screen=False):
         self.wm, self.actor, self.normalizer, self.critic = wm, actor, normalizer, critic
         self.heads, self.amp, self.features = heads, amp, features
         self.analytic_heads = analytic_heads
@@ -157,6 +157,7 @@ class TaskImagination:
         self.proprio_dim = analytic_heads.proprio_dim if analytic_heads is not None else 0
         self._pass_obs_context = bool(getattr(analytic_heads, 'joint_pos_biased', False)) if analytic_heads is not None else False
         self.precision, self.horizon, self.gamma, self.v_max = precision, horizon, gamma, v_max
+        self.clearance, self.screen = clearance, screen
         self.compile_mode = compile_mode
         self.activation_checkpointing = bool(activation_checkpointing)
         self.graph_safe = graph_safe
@@ -304,7 +305,8 @@ class TaskImagination:
             reward, score = self.amp.reward(
                 flat(feature[:-1]), flat(feature[1:]), self.analytic_heads.dt * sum(terms.values())
             )
-        return reward.float().reshape(h, b), score.float().reshape(h, b)
+        cost = None if self.clearance is None else self.clearance(next_fk, flat(delayed)).reshape(h, b)
+        return reward.float().reshape(h, b), score.float().reshape(h, b), cost
 
     def _style_reward(self, states, rewards):
         from supermimic.mdp.amp import body_features
@@ -365,7 +367,7 @@ class TaskImagination:
             cont = cat(conts_chunks)
             contacts = cat(contacts_chunks)
             rel_heights = cat(rel_h_chunks)
-            rewards, scores = self.analytic_reward(
+            rewards, scores, cost = self.analytic_reward(
                 states, actions, prevs, commands, modes, timeouts, cont, contacts, rel_heights
             )
             alive = survival_weights(cont, self.graph_safe)
@@ -376,7 +378,9 @@ class TaskImagination:
             if self.v_max is not None:
                 value = value.clamp(min=-self.v_max, max=self.v_max)
             objective = total + self.gamma**self.horizon * alive[-1] * value
-            return dict(
+            objective, extra = actor_extras(
+                objective, discounts, weights, cost, self.screen, cont, modes, timeouts)
+            return dict(**extra,
                 objective=objective.mean(), task_return=total.mean(), critic_inputs=x,
                 rewards=rewards, continuations=cont, imagined_actions=actions.detach(),
                 recovery_mode_fraction=modes.float().mean(), style_score=scores.mean(),

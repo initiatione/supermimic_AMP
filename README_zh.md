@@ -2,6 +2,8 @@
 
 [English](README.md) · [T800 优化日志](docs/T800_OPTIMIZATION_LOG.md)
 
+[AMP 双腿间距与主动场景复习实验（V0–V3）](docs/AMP_SCENARIO_REVIEW.md)
+
 本项目基于 mjlab，使用 SuperMimic/WMRL 训练 Unitree G1（29-DoF）和 EngineAI T800（25-DoF）的速度跟踪与跌倒恢复策略。学习流程为：真实仿真采集 → 世界模型拟合（`GenCoord` + `Bryson`）→ 想象轨迹 BPTT 更新 actor（`Muon` + `LayerNorm/GELU`）→ GAE 目标拟合 critic。AMP 任务额外训练运动风格判别器；普通速度任务不使用 AMP。
 
 当前训练不使用 PPO 优化器、概率比裁剪、KL 调度或 teacher。`rsl_rl` 仍提供网络、归一化及 mjlab 导入兼容，尚未从依赖中删除。新训练随机初始化网络，不需要预训练 checkpoint。
