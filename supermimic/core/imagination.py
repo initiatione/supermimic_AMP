@@ -87,9 +87,9 @@ def compute_v_max(env, gamma, amp=None, critic_value_clamp=-1.0):
     return max_step / max(1.0 - float(gamma), 1e-6)
 
 
-def update_critic(critic, optimizer, rollout, epochs=2, minibatches=4, return_tensor=False, gamma=0.99, lam=0.95, return_metrics=False, v_max=None, compile_step=False, compile_mode='default'):
+def update_critic(critic, optimizer, rollout, epochs=2, minibatches=4, return_tensor=False, gamma=0.99, lam=0.95, return_metrics=False, v_max=None, compile_step=False, compile_mode='default', update_norm=True):
     x = rollout['critic_inputs'].detach()
-    if isinstance(getattr(critic,'norm',None),RunningNorm):
+    if update_norm and isinstance(getattr(critic,'norm',None),RunningNorm):
         critic.norm.update(x)
     with torch.no_grad():
         values = critic(x)
@@ -139,3 +139,15 @@ def update_critic(critic, optimizer, rollout, epochs=2, minibatches=4, return_te
     if return_metrics:
         return result, diagnostics
     return result if return_tensor else float(result)
+
+
+def survival_weights(continuations, graph_safe=False):
+    """PartyMimic objective.py (MIT). Avoid cumprod backward's host zero check."""
+    if not graph_safe or not continuations.requires_grad:
+        return continuations.cumprod(0)
+    product = torch.ones_like(continuations[0])
+    prefix = []
+    for step in continuations.unbind(0):
+        product = product * step
+        prefix.append(product)
+    return torch.stack(prefix)

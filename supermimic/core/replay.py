@@ -63,8 +63,9 @@ class SequenceReplay:
                 allowed.add('next_task/obs_frame')
         return allowed
 
-    def add(self, transition, dynamics_valid=None):
-        values = dict(state=pack(transition.state), next_state=pack(transition.next_state),
+    def add(self, transition, dynamics_valid=None, *, packed=None):
+        state, next_state = packed if packed is not None else (pack(transition.state), pack(transition.next_state))
+        values = dict(state=state, next_state=next_state,
                       action=transition.action, context=transition.context,
                       terminated=transition.terminated, truncated=transition.truncated,
                       episode_id=transition.episode_id, reward=transition.reward,

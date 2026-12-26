@@ -1,5 +1,7 @@
 # WMRL / SuperMimic
 
+T800 性能对照、PartyMimic 迁移、分区 CUDA Graph 和基准命令见 [训练性能验证](../docs/SUPERMIMIC_P0.md)。
+
 四个 G1 任务共用 `scripts/train.py <任务 ID>` 入口。完整安装、训练、续训、播放和导出说明见根目录 [中文 README](../README_zh.md) / [English README](../README.md)。
 
 | 任务 | 默认环境数 | 想象任务头 | AMP |

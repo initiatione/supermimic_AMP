@@ -32,14 +32,15 @@ def read_physics(env):
     fq, fv = idx.free_joint_q_adr.long(), idx.free_joint_v_adr.long()
     if fq.numel() != 7 or fv.numel() != 6:
         raise ValueError("Expected exactly one floating root")
-    quat = q[:, fq[3:7]].clone()
+    # Tensor indexing already owns a copy, unlike basic slices.
+    quat = q[:, fq[3:7]]
     return PhysicsState(
-        q[:, fq[:3]].clone() - env.scene.env_origins,
+        q[:, fq[:3]] - env.scene.env_origins,
         quat,
-        v[:, fv[:3]].clone(),
-        quat_apply(quat, v[:, fv[3:6]]).clone(),
-        q[:, idx.joint_q_adr.long()].clone(),
-        v[:, idx.joint_v_adr.long()].clone(),
+        v[:, fv[:3]],
+        quat_apply(quat, v[:, fv[3:6]]),
+        q[:, idx.joint_q_adr.long()],
+        v[:, idx.joint_v_adr.long()],
     )
 
 
@@ -62,6 +63,7 @@ def read_task_metadata(env):
 
 class CaptureEnv(ManagerBasedRlEnv):
     """Capture snapshots at the existing reset boundary; no extra forward call."""
+    physics_graph = None
     _collecting = False
     terminal_snapshot = None
     minimal_labels = False
@@ -78,6 +80,9 @@ class CaptureEnv(ManagerBasedRlEnv):
             self.terminal_snapshot = (ids, state, task)
         super()._reset_idx(env_ids)
 
+    def native_step(self, action):
+        return super().step(action)
+
     def step(self, action):
         self.contact_labels = None
         original_compute = self.reward_manager.compute
@@ -89,7 +94,9 @@ class CaptureEnv(ManagerBasedRlEnv):
         self.terminal_snapshot = None
         self._collecting = True
         try:
-            return super().step(action)
+            if self.physics_graph is not None:
+                return self.physics_graph.step(self, action)
+            return self.native_step(action)
         finally:
             self._collecting = False
             self.reward_manager.compute = original_compute
@@ -141,7 +148,7 @@ class PhysicsCollector:
                 "encoder_bias": len(robot.joint_names),
             }
 
-    def context(self):
+    def context(self, task=None):
         env = self.env
         if self.sim_context is not None:
             context = self.sim_context.read(env)
@@ -153,7 +160,8 @@ class PhysicsCollector:
                               expand(env.scene["robot"].data.encoder_bias)), -1).clone()
         if getattr(env, "learned_task", False):
             from supermimic.core.task_model import task_context
-            task = read_task_metadata(env)
+            if task is None:
+                task = read_task_metadata(env)
             context = task_context(context, task["observation_history"], task, env.max_episode_length)
         return context
 
@@ -161,7 +169,7 @@ class PhysicsCollector:
     def step(self, action):
         state = read_physics(self.env)
         task = read_task_metadata(self.env)
-        context = self.context()
+        context = self.context(task)
         ids = self.episode_ids.clone()
         _, reward, terminated, truncated, _ = self.env.step(action)
         next_state = read_physics(self.env)

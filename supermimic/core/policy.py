@@ -12,6 +12,23 @@ class _CudaGraphEmpiricalNormalization(EmpiricalNormalization):
     """EmpiricalNormalization with in-place _std update for CUDA graph pointer stability."""
 
     @torch.jit.unused
+    @torch.no_grad()
+    def update_device(self, x):
+        """EmpiricalNormalization with a device-side sample cap for collection."""
+        next_count = self.count + x.shape[0]
+        active = self.count < self.until if self.until is not None else next_count > 0
+        rate = x.shape[0] / next_count.clamp_min(1)
+        mean = x.mean(dim=0, keepdim=True)
+        delta = mean - self._mean
+        new_mean = self._mean + rate * delta
+        var = x.var(dim=0, unbiased=False, keepdim=True)
+        new_var = self._var + rate * (var - self._var + delta * (mean - new_mean))
+        self._mean.copy_(torch.where(active, new_mean, self._mean))
+        self._var.copy_(torch.where(active, new_var, self._var))
+        self._std.copy_(torch.where(active, new_var.sqrt(), self._std))
+        self.count.copy_(torch.where(active, next_count, self.count))
+
+    @torch.jit.unused
     def update(self, x: torch.Tensor) -> None:
         std_buf = self._std
         super().update(x)

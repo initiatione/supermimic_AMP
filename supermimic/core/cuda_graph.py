@@ -31,8 +31,8 @@ def _identity(state: list[torch.Tensor]) -> list[int]:
 
 
 @functools.cache
-def _capture_stream_and_pool(device: torch.device):
-    return torch.cuda.Stream(device), torch.cuda.graph_pool_handle()
+def _capture_stream(device: torch.device):
+    return torch.cuda.Stream(device)
 
 
 def _clone_tree(obj):
@@ -79,13 +79,19 @@ class CapturedUpdate:
         self._outputs = None
         self._disabled = False
 
+    @property
+    def captured(self):
+        return self._graph is not None
+
     def __call__(self, inputs):
+        if self._disabled:
+            return self._fn(inputs)
         state = self._state()
         if not state or not state[0].is_cuda:
             return self._fn(inputs)
         device = state[0].device
         with torch.cuda.device(device):
-            stream, pool = _capture_stream_and_pool(device)
+            stream = _capture_stream(device)
             if self._inputs is None:
                 self._inputs = _clone_tree(inputs)
             else:
@@ -97,13 +103,14 @@ class CapturedUpdate:
                     outputs = self._fn(self._inputs)
                 torch.cuda.current_stream().wait_stream(stream)
                 return outputs
-            if self._disabled:
-                return self._fn(inputs)
             if self._graph is None:
                 torch.cuda.synchronize(device)
+                # PartyMimic releases the eager warmup pool before reserving
+                # private graph pools. Warp also needs free memory at replay.
+                torch.cuda.empty_cache()
                 graph = torch.cuda.CUDAGraph()
                 try:
-                    with torch.cuda.graph(graph, pool=pool, stream=stream):
+                    with torch.cuda.graph(graph, stream=stream):
                         self._outputs = self._fn(self._inputs)
                 except Exception as err:  # capture-unsafe op (host sync / pageable copy)
                     self._disabled = True
@@ -117,5 +124,4 @@ class CapturedUpdate:
             elif _identity(state) != self._identity:
                 raise RuntimeError("A captured CUDA graph tensor moved or was reallocated")
             self._graph.replay()
-            torch.cuda.current_stream().synchronize()
             return self._outputs

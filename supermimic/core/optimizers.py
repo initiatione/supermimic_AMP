@@ -6,13 +6,106 @@ import torch
 from torch import nn
 
 
+@torch.no_grad()
+def _device_muon_step(optimizer):
+    """Adapted from PartyMimic optim.py (see licenses/PartyMimic.MIT).
+
+    Keep the native state layout and weight decay, but never extract LR to Python.
+    """
+    from torch.optim._muon import _adjust_lr, _zeropower_via_newtonschulz
+
+    for group in optimizer.param_groups:
+        lr, momentum = group['lr'], group['momentum']
+        for p in group['params']:
+            if p.grad is None:
+                continue
+            state = optimizer.state[p]
+            if 'momentum_buffer' not in state:
+                state['momentum_buffer'] = torch.zeros_like(p.grad)
+            buf = state['momentum_buffer']
+            buf.lerp_(p.grad, 1 - momentum)
+            direction = p.grad.lerp(buf, momentum) if group['nesterov'] else buf
+            direction = _zeropower_via_newtonschulz(
+                direction, group['ns_coefficients'], group['ns_steps'], group['eps'])
+            scale = _adjust_lr(1.0, group['adjust_lr_fn'], p.shape)
+            p.mul_(1 - lr * group['weight_decay'])
+            p.add_(direction.to(p.dtype) * (-scale * lr))
+
+
+def _batched_orthogonalize(directions, group):
+    """Run Muon's Newton-Schulz iteration independently for equal-shaped matrices."""
+    a, b, c = group['ns_coefficients']
+    # Cast directly into the batch. Avoid allocating a second FP32 stack.
+    x = directions[0].new_empty((len(directions), *directions[0].shape), dtype=torch.bfloat16)
+    torch._foreach_copy_(list(x.unbind()), list(directions))
+    transpose = x.size(-2) > x.size(-1)
+    if transpose:
+        x = x.mT
+    x.div_(x.norm(dim=(-2, -1), keepdim=True).clamp_min_(group['eps']))
+    for _ in range(group['ns_steps']):
+        gram = torch.bmm(x, x.mT)
+        poly = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+        x = torch.baddbmm(x, poly, x, beta=a)
+    return x.mT if transpose else x
+
+
+@torch.no_grad()
+def _batched_muon_step(optimizer):
+    """Group only active, compatible weights. Preserve native per-parameter momentum."""
+    from torch.optim._muon import _adjust_lr, _zeropower_via_newtonschulz
+
+    for group in optimizer.param_groups:
+        buckets = {}
+        for p in group['params']:
+            if p.grad is not None:
+                buckets.setdefault((p.device, p.dtype, p.shape), []).append(p)
+        for params in buckets.values():
+            grads = [p.grad for p in params]
+            buffers = []
+            for p in params:
+                state = optimizer.state[p]
+                if 'momentum_buffer' not in state:
+                    state['momentum_buffer'] = torch.zeros_like(p.grad)
+                buffers.append(state['momentum_buffer'])
+            momentum = group['momentum']
+            torch._foreach_lerp_(buffers, grads, 1 - momentum)
+            directions = torch._foreach_lerp(grads, buffers, momentum) if group['nesterov'] else buffers
+            if len(params) == 1:
+                updates = [_zeropower_via_newtonschulz(
+                    directions[0], group['ns_coefficients'], group['ns_steps'], group['eps'])]
+            else:
+                updates = _batched_orthogonalize(directions, group).unbind()
+            lr = group['lr']
+            alpha = -_adjust_lr(1., group['adjust_lr_fn'], params[0].shape) * lr
+            torch._foreach_mul_(params, 1 - lr * group['weight_decay'])
+            for p, update in zip(params, updates, strict=True):
+                if torch.is_tensor(alpha):
+                    # Mixed-dtype addcmul avoids materializing scaled FP32 matrices.
+                    p.addcmul_(update, alpha)
+                else:
+                    p.add_(update, alpha=alpha)
+
+
+def restore_optimizer(optimizer, saved):
+    """Restore moments while retaining the runtime capture mode across resumes."""
+    modes = [(torch.is_tensor(g['lr']), g.get('capturable')) for g in optimizer.param_groups]
+    optimizer.load_state_dict(saved)
+    for group, (tensor_lr, capturable) in zip(optimizer.param_groups, modes, strict=True):
+        device = group['params'][0].device
+        group['lr'] = (torch.as_tensor(group['lr'], device=device, dtype=torch.float32)
+                       if tensor_lr else float(group['lr']))
+        if capturable is not None:
+            group['capturable'] = capturable
+
+
 class CompositeOptimizer:
     """Drop-in optimizer wrapper coordinating Adam and Muon parameter groups."""
 
-    def __init__(self, optimizers: list[torch.optim.Optimizer]):
+    def __init__(self, optimizers: list[torch.optim.Optimizer], *, batch_muon=False):
         if not optimizers:
             raise ValueError('CompositeOptimizer requires at least one optimizer')
         self.optimizers = list(optimizers)
+        self.batch_muon = batch_muon
 
     @property
     def param_groups(self) -> list[dict]:
@@ -22,9 +115,17 @@ class CompositeOptimizer:
         for opt in self.optimizers:
             opt.zero_grad(set_to_none=set_to_none)
 
+    def step_child(self, opt):
+        if isinstance(opt, getattr(torch.optim, 'Muon', ())):
+            if self.batch_muon:
+                return _batched_muon_step(opt)
+            if torch.is_tensor(opt.param_groups[0]['lr']):
+                return _device_muon_step(opt)
+        return opt.step()
+
     def step(self) -> None:
         for opt in self.optimizers:
-            opt.step()
+            self.step_child(opt)
 
     def state_dict(self) -> dict:
         return {
@@ -94,6 +195,7 @@ def build_optimizer(
     betas: tuple[float, float] = (0.9, 0.999),
     hidden_style: str = 'sequential_inner',
     capturable: bool = False,
+    batch_muon: bool = False,
 ) -> torch.optim.Optimizer | CompositeOptimizer:
     """Build either legacy Adam or official-style Muon (hidden 2D Linear weights) + Adam (rest)."""
     params = list(module.parameters())
@@ -122,5 +224,5 @@ def build_optimizer(
     adam = torch.optim.Adam(rest, lr=adam_lr, **adam_kwargs)
     if not hidden:
         return CompositeOptimizer([adam])
-    muon = torch.optim.Muon(hidden, lr=lr, adjust_lr_fn='match_rms_adamw')
-    return CompositeOptimizer([adam, muon])
+    muon = torch.optim.Muon(hidden, lr=adam_lr.clone() if torch.is_tensor(adam_lr) else lr, adjust_lr_fn='match_rms_adamw')
+    return CompositeOptimizer([adam, muon], batch_muon=batch_muon)

@@ -43,6 +43,11 @@ class SuperMimicConfig:
     critic_value_clamp: float | None = None
     critic_layer_norm: bool | None = None
     cuda_graphs: bool = False
+    compile_chunk: int = 1
+    profile_stages: bool = False
+    wm_batch_muon: bool | None = None
+    physics_graph: bool | None = None
+    collection_graphs: bool | None = None
     compile_mode: Literal['default','max-autotune-no-cudagraphs','reduce-overhead'] = 'default'
     activation_checkpointing: bool = False
     async_checkpoint: bool = True
@@ -143,7 +148,7 @@ def build_arguments(task_id,cfg,log_dir,device):
             'utd':sm.utd if agent.num_steps_per_env==reference.num_steps_per_env else 1./agent.num_steps_per_env,'critic_epochs':agent.algorithm.num_learning_epochs,
             'critic_minibatches':agent.algorithm.num_mini_batches,'gamma':agent.algorithm.gamma,
             'gae_lambda':agent.algorithm.lam}
-    values.update({k:v for k,v in asdict(sm).items() if k in ('wm_batch_size','buffer_steps','warmup_steps','horizon','wm_batches','wm_pretrain_updates','wm_width','exploration_initial','wm_microbatch','lr_decay_updates','discriminator_lr','compile_mode')})
+    values.update({k:v for k,v in asdict(sm).items() if k in ('wm_batch_size','buffer_steps','warmup_steps','horizon','wm_batches','wm_pretrain_updates','wm_width','exploration_initial','wm_microbatch','lr_decay_updates','discriminator_lr','compile_mode','compile_chunk')})
     for opt_key in ('batch_size', 'actor_microbatch', 'exploration_final', 'exploration_decay_updates',
                     'holdout_fraction', 'critic_value_clamp', 'actor_hidden_dims'):
         opt_val = getattr(sm, opt_key)
@@ -164,6 +169,13 @@ def build_arguments(task_id,cfg,log_dir,device):
         args.append('--actor-layer-norm' if sm.actor_layer_norm else '--no-actor-layer-norm')
     if sm.critic_layer_norm is not None:
         args.append('--critic-layer-norm' if sm.critic_layer_norm else '--no-critic-layer-norm')
+    if sm.collection_graphs is not None:
+        args.append('--collection-graphs' if sm.collection_graphs else '--no-collection-graphs')
+    if sm.physics_graph is not None:
+        args.append('--physics-graph' if sm.physics_graph else '--no-physics-graph')
+    if sm.wm_batch_muon is not None:
+        args.append('--wm-batch-muon' if sm.wm_batch_muon else '--no-wm-batch-muon')
+    if sm.profile_stages:args.append('--profile-stages')
     args.append('--cuda-graphs' if sm.cuda_graphs else '--no-cuda-graphs')
     args.append('--activation-checkpointing' if sm.activation_checkpointing else '--no-activation-checkpointing')
     args.append('--async-checkpoint' if sm.async_checkpoint else '--no-async-checkpoint')

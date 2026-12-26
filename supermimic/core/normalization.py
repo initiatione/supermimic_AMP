@@ -42,13 +42,41 @@ class RunningNorm(nn.Module):
         self.register_buffer('var', torch.ones(dim))
         self.register_buffer('count', torch.zeros((), dtype=torch.float64))
         self._host_count = 0
+        self.device_updates = False
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
         self._host_count = float(self.count)
 
     @torch.no_grad()
+    def update_device(self, x, valid=None):
+        """Fixed-shape parallel moments for replay, including empty terminal masks."""
+        x = x.reshape(-1, self.mean.numel()).float()
+        if valid is None:
+            n = len(x)
+            mean, var = x.mean(0), x.var(0, unbiased=False)
+        else:
+            valid = valid.reshape(-1, 1)
+            n = valid.sum()
+            denom = n.clamp_min(1)
+            mean = torch.where(valid, x, 0.).sum(0) / denom
+            var = torch.where(valid, (x - mean).square(), 0.).sum(0) / denom
+        total = self.count + n
+        active = (self.count < self.max_count) & (total > self.count)
+        delta = mean - self.mean
+        divisor = total.clamp_min(1)
+        combined = (self.var*self.count + var*n + delta.square()*self.count*n/divisor) / divisor
+        self.var.copy_(torch.where(active, combined, self.var))
+        self.mean.copy_(torch.where(active, self.mean + delta*n/divisor, self.mean))
+        self.count.copy_(torch.where(active, total, self.count))
+        self._host_count = None
+
+    @torch.no_grad()
     def update(self, x):
+        if self.device_updates:
+            return self.update_device(x)
+        if self._host_count is None:
+            self._host_count = float(self.count)
         if self._host_count >= self.max_count or not x.numel(): return
         x = x.reshape(-1, self.mean.numel()).float()
         n = len(x); total = self._host_count + n

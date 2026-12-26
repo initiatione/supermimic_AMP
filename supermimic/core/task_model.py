@@ -13,6 +13,7 @@ from torch.utils.checkpoint import checkpoint
 
 from .world_model import WorldModel, DYNAMICS_KEYS, contact_targets
 from .normalization import RunningNorm
+from .imagination import survival_weights
 from .state import delta, integrate, unpack
 from .p4 import TASK_KEYS
 from supermimic.mdp.recovery import RecoveryHeads
@@ -47,7 +48,11 @@ class TaskWorldModel(WorldModel):
 
     @torch.no_grad()
     def update_task_stats(self, next_history, reward, valid):
-        self.frame_norm.update(next_history[..., -1, :][valid])
+        frame = next_history[..., -1, :]
+        if self.frame_norm.device_updates:
+            self.frame_norm.update_device(frame, valid)
+        else:
+            self.frame_norm.update(frame[valid])
         self.reward_norm.update(reward.unsqueeze(-1))
 
     def predict(self, state, action, context):
@@ -133,7 +138,7 @@ class TaskImagination:
     def __init__(self, wm, actor, normalizer, critic, heads, amp=None, features=None,
                  compile=False, precision='bf16', horizon=32, gamma=.99, v_max=None,
                  compile_mode='default', activation_checkpointing=False, chunk_size=8,
-                 analytic_heads=None, scan_max_distance=5.0, scan_center_idx=None):
+                 analytic_heads=None, scan_max_distance=5.0, scan_center_idx=None, compile_chunk=1, graph_safe=False):
         self.wm, self.actor, self.normalizer, self.critic = wm, actor, normalizer, critic
         self.heads, self.amp, self.features = heads, amp, features
         self.analytic_heads = analytic_heads
@@ -144,19 +149,23 @@ class TaskImagination:
         self.precision, self.horizon, self.gamma, self.v_max = precision, horizon, gamma, v_max
         self.compile_mode = compile_mode
         self.activation_checkpointing = bool(activation_checkpointing)
-        self.chunk_size = max(1, int(chunk_size))
+        self.graph_safe = graph_safe
+        multi = compile and compile_chunk > 1
+        self.chunk_size = compile_chunk if multi else max(1, int(chunk_size))
         self.phase_period = None
         wm.mlp_dtype = torch.bfloat16 if precision=='bf16' else None
         critic.mlp_dtype = wm.mlp_dtype
         if amp is not None:
             from .normalization import TensorAMPNormalizer
             amp.normalizer = TensorAMPNormalizer(amp.normalizer, amp.device)
-        self.step = torch.compile(self._step, fullgraph=True, mode=compile_mode) if compile else self._step
-        self.chunk_fn = self._run_chunk
+        self.step = torch.compile(self._step, fullgraph=True, mode=compile_mode) if compile and not multi else self._step
+        self.chunk_fn = (torch.compile(self._run_chunk, fullgraph=True, mode=compile_mode)
+            if multi else self._run_chunk)
         if analytic_heads is not None:
-            self.analytic_step = torch.compile(self._analytic_step, fullgraph=True, mode=compile_mode) if compile else self._analytic_step
+            self.analytic_step = torch.compile(self._analytic_step, fullgraph=True, mode=compile_mode) if compile and not multi else self._analytic_step
             self.analytic_reward = torch.compile(self._analytic_reward, fullgraph=True, mode=compile_mode) if compile else self._analytic_reward
-            self.analytic_chunk_fn = self._run_analytic_chunk
+            self.analytic_chunk_fn = (torch.compile(self._run_analytic_chunk, fullgraph=True, mode=compile_mode)
+                if multi else self._run_analytic_chunk)
         self.wm_loss = torch.compile(self._wm_loss, fullgraph=True, mode=compile_mode) if compile else self._wm_loss
         self.wm_loss_and_stats = torch.compile(self._wm_loss_and_stats, fullgraph=True, mode=compile_mode) if compile else self._wm_loss_and_stats
         self.style_reward = torch.compile(self._style_reward, fullgraph=True, mode=compile_mode) if compile and amp is not None else self._style_reward
@@ -170,8 +179,7 @@ class TaskImagination:
     def value_input(self, state, previous, context):
         return (self.wm.inputs(state, previous, context)-self.wm.input_mean)/self.wm.input_std
 
-    def _step(self, state, history, previous, physics_context, task):
-        context = task_context(physics_context, history, task, self.heads.max_episode_steps)
+    def _step(self, state, history, previous, context, task):
         with torch.autocast('cuda', dtype=torch.bfloat16) if self.precision=='bf16' else nullcontext():
             action = self.actor(self.normalizer(history.flatten(1))).float()
         ns, _, frame, reward, death, counter = self.wm.predict(state, action, context)
@@ -200,8 +208,9 @@ class TaskImagination:
         values_c, rewards_c, conts_c, actions_c, states_c = [], [], [], [], []
         for _ in range(step_dummy.shape[0]):
             context = task_context(physics_context, history, task, self.heads.max_episode_steps)
-            values_c.append(self.value_input(state, previous, context))
-            state, history, previous, task, reward, cont = self.step(state, history, previous, physics_context, task)
+            with torch.no_grad():
+                values_c.append(self.value_input(state, previous, context))
+            state, history, previous, task, reward, cont = self.step(state, history, previous, context, task)
             rewards_c.append(reward)
             conts_c.append(cont)
             actions_c.append(previous)
@@ -212,9 +221,8 @@ class TaskImagination:
             stack(values_c), stack(rewards_c), stack(conts_c), stack(actions_c), stack(states_c),
         )
 
-    def _analytic_step(self, state, history, previous, physics_context, task, rand_u):
+    def _analytic_step(self, state, history, previous, physics_context, task, rand_u, context):
         command = self.analytic_heads.command(state, task)
-        context = task_context(physics_context, history, task, self.heads.max_episode_steps)
         with torch.autocast('cuda', dtype=torch.bfloat16) if self.precision == 'bf16' else nullcontext():
             action = self.actor(self.normalizer(history.flatten(1))).float()
         ns, contact, frame, _, _, _ = self.wm.predict(state, action, context)
@@ -240,9 +248,10 @@ class TaskImagination:
         modes_c, timeouts_c, conts_c, contacts_c, rel_h_c = [], [], [], [], []
         for t in range(rand_u_chunk.shape[0]):
             context = task_context(physics_context, history, task, self.heads.max_episode_steps)
-            values_c.append(self.value_input(state, previous, context))
+            with torch.no_grad():
+                values_c.append(self.value_input(state, previous, context))
             ns, history, action, next_task, command, delayed, timeout, cont, contact, rel_h = self.analytic_step(
-                state, history, previous, physics_context, task, rand_u_chunk[t]
+                state, history, previous, physics_context, task, rand_u_chunk[t], context
             )
             states_c.append(ns); actions_c.append(action); prevs_c.append(previous); commands_c.append(command)
             modes_c.append(delayed); timeouts_c.append(timeout); conts_c.append(cont)
@@ -318,7 +327,8 @@ class TaskImagination:
                 contacts_chunks.append(out[off + 8])
                 rel_h_chunks.append(out[off + 9])
             context = task_context(physics_context, history, task, self.heads.max_episode_steps)
-            values_chunks.append(self.value_input(state, previous, context)[None])
+            terminal = self.value_input(state, previous, context)
+            values_chunks.append(terminal.detach()[None])
             x = cat(values_chunks)
             states = cat(states_chunks)
             actions = cat(actions_chunks)
@@ -332,11 +342,11 @@ class TaskImagination:
             rewards, scores = self.analytic_reward(
                 states, actions, prevs, commands, modes, timeouts, cont, contacts, rel_heights
             )
-            alive = cont.cumprod(0)
+            alive = survival_weights(cont, self.graph_safe)
             weights = torch.cat((torch.ones_like(alive[:1]), alive[:-1]), 0)
             discounts = self.gamma**torch.arange(self.horizon, device=state.device, dtype=state.dtype)[:, None]
             total = (discounts * weights * rewards).sum(0)
-            value = self.critic(x[-1])
+            value = self.critic(terminal)
             if self.v_max is not None:
                 value = value.clamp(min=-self.v_max, max=self.v_max)
             objective = total + self.gamma**self.horizon * alive[-1] * value
@@ -365,7 +375,8 @@ class TaskImagination:
             actions_chunks.append(out[off+3])
             states_chunks.append(out[off+4])
         context = task_context(physics_context, history, task, self.heads.max_episode_steps)
-        values_chunks.append(self.value_input(state, previous, context)[None])
+        terminal = self.value_input(state, previous, context)
+        values_chunks.append(terminal.detach()[None])
         x = cat(values_chunks)
         rewards = cat(rewards_chunks)
         cont = cat(conts_chunks)
@@ -375,11 +386,11 @@ class TaskImagination:
             rewards,scores=self.style_reward(states,rewards)
         else:
             scores=torch.zeros_like(rewards)
-        alive = cont.cumprod(0)
+        alive = survival_weights(cont, self.graph_safe)
         weights = torch.cat((torch.ones_like(alive[:1]), alive[:-1]), 0)
         discounts = self.gamma**torch.arange(self.horizon, device=state.device)[:, None]
         total = (discounts*weights*rewards).sum(0)
-        value = self.critic(x[-1])
+        value = self.critic(terminal)
         if self.v_max is not None:
             value = value.clamp(min=-self.v_max, max=self.v_max)
         objective = total+self.gamma**self.horizon*alive[-1]*value

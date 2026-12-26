@@ -5,6 +5,7 @@ It does not claim bitwise continuation of simulator internal/contact state.
 """
 import argparse,copy,json,time,random,os
 from pathlib import Path
+from contextlib import nullcontext
 import numpy as np
 import torch
 from supermimic.adapters.mjlab import CaptureEnv
@@ -12,7 +13,8 @@ from supermimic.core.collection import OnlineCollection
 from supermimic.core.replay import SequenceReplay
 from supermimic.core.world_model import WorldModel, DYNAMICS_KEYS
 from supermimic.core.imagination import ValueModel,freeze_parameters,update_critic,compute_v_max
-from supermimic.core.optimizers import build_optimizer,set_lr
+from supermimic.core.optimizers import build_optimizer,set_lr,restore_optimizer
+from supermimic.core.profiling import StageTimer
 from supermimic.core.sim_context import extract_action_scale_offset
 from supermimic.core.reset_sampling import DualPoolReturnSampler
 from supermimic.core.cuda_graph import CapturedUpdate,graph_state
@@ -38,7 +40,7 @@ DEFAULTS={'num_envs':4090,'batch_size':4096,'wm_batch_size':2048,'buffer_steps':
           'critic_value_clamp':-1.0,'critic_layer_norm':True,
           'cuda_graphs':False,'compile_mode':'default','activation_checkpointing':False,
           'async_checkpoint':True,'slim_replay':True,
-          'seed':42,'compile':True}
+          'seed':42,'compile':True,'compile_chunk':1,'profile_stages':False,'wm_batch_muon':False,'physics_graph':False,'collection_graphs':False}
 LEGACY_RESUME_DEFAULTS={'batch_size':1024,'actor_microbatch':1024,'precision':'fp32','dynamics_mode':'local_increment',
                         'wm_loss_mode':'delta_std','optimizer':'adam','context_mode':'full',
                         'reset_sampling':'uniform','scale_actions':False,'encoder_bias_obs':False,
@@ -50,7 +52,8 @@ LEGACY_RESUME_DEFAULTS={'batch_size':1024,'actor_microbatch':1024,'precision':'f
 _ALLOWED_RESUME_OVERRIDES=(
     'batch_size','wm_microbatch','actor_microbatch','precision','compile','compile_mode',
     'horizon','exploration_initial','exploration_final','exploration_decay_updates',
-    'reset_sampling','critic_value_clamp','cuda_graphs','activation_checkpointing','async_checkpoint','slim_replay'
+    'reset_sampling','critic_value_clamp','cuda_graphs','activation_checkpointing','async_checkpoint','slim_replay',
+    'compile_chunk','profile_stages','wm_batch_muon','physics_graph','collection_graphs'
 )
 
 
@@ -75,13 +78,15 @@ def arguments(argv=None):
     a=p.parse_args(argv);checkpoint=None
     if a.resume:
         checkpoint=torch.load(a.resume,map_location='cpu',weights_only=False)
-        if checkpoint.get('fast_schema')!=3 or checkpoint.get('initialization')!='scratch':
-            p.error('Resume needs a scratch-training checkpoint (fast_schema=3); legacy policies remain usable for playback/export')
+        if checkpoint.get('fast_schema')!=3 or checkpoint.get('initialization') not in ('scratch', 'warm_start'):
+            p.error('Resume needs a WMRL training checkpoint (fast_schema=3); legacy policies remain usable for playback/export')
     wm_loss_supplied = a.wm_loss_mode is not None
     for key,default in DEFAULTS.items():
         legacy_default = LEGACY_RESUME_DEFAULTS.get(key, default)
-        prior=(checkpoint['config'].get(key,legacy_default) if checkpoint and key not in
-               ('wm_microbatch','actor_microbatch') else default)
+        # Replay the measured microbatch sizes unless explicitly overridden.
+        prior = checkpoint['config'].get(key, legacy_default) if checkpoint else default
+        if key == 'profile_stages':
+            prior = False
         supplied=getattr(a,key)
         if checkpoint and supplied is not None and supplied!=prior and key not in _ALLOWED_RESUME_OVERRIDES:
             p.error(f'Resume config mismatch for {key}: {supplied} != {prior}')
@@ -101,6 +106,12 @@ def arguments(argv=None):
     if a.reset_sampling not in ('return','uniform'):p.error('reset_sampling: return or uniform')
     if a.compile_mode not in ('default','max-autotune-no-cudagraphs','reduce-overhead'):
         p.error('compile_mode: default, max-autotune-no-cudagraphs or reduce-overhead')
+    if a.wm_batch_muon and a.optimizer != 'muon':
+        p.error('--wm-batch-muon requires --optimizer muon')
+    if a.compile_chunk < 1 or (a.compile_chunk > 1 and not a.compile):
+        p.error('Use a positive --compile-chunk and enable compilation for multi-step chunks')
+    if a.profile_stages and (a.cuda_graphs or not a.device.startswith('cuda')):
+        p.error('--profile-stages requires CUDA with --no-cuda-graphs for per-operation events')
     if a.cuda_graphs and a.compile and a.compile_mode == 'reduce-overhead':
         p.error('--cuda-graphs cannot be combined with --compile-mode reduce-overhead')
     try:
@@ -132,6 +143,11 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
     config['task_model']='learned observation/reward/termination' if learned_task else 'analytic AMP/recovery'
     config['task']='WMRL scratch; startup DR on, random interval pushes off'
     config['initialization']='scratch; no pretrained policy, world model or teacher'
+    config['init_policy'] = resume['config'].get('init_policy') if resume else None
+    initialization = 'warm_start' if config['init_policy'] else 'scratch'
+    if config['init_policy']:
+        config['initialization'] = 'actor and proprioceptive normalizer warm start'
+        config['task'] = config['task'].replace('scratch', 'warm start')
     config['normalization']='online train-partition actor/WM statistics; independent imagined-input critic statistics; frozen only during BPTT'
     (a.output/'config.json').write_text(json.dumps(config,indent=2))
     env_signature=None
@@ -211,6 +227,9 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
         print(f'[SuperMimic] Collecting initial replay: {a.num_envs} envs (train={len(train_ids)}, holdout={len(holdout)}); '
               f'context={a.context_mode} ({collector.collector.context_schema}); encoder_bias_obs={getattr(heads,"joint_pos_biased",a.encoder_bias_obs)}; '
               f'reset_sampling={a.reset_sampling} ({"active" if active_sampler else "uniform"}); slim_replay={a.slim_replay}; log directory: {a.output}',flush=True)
+        if a.physics_graph:
+            from supermimic.adapters.physics_graph import PhysicsGraph
+            env.physics_graph = PhysicsGraph(env)
         if resume:
             # Network construction consumes RNG; restore only once construction is complete below.
             collector.total_steps=ck['collection_steps']
@@ -229,6 +248,8 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                           **extra).to(a.device)
             fit_initial_statistics(wm,norm,replay,train_ids)
         collector.world_model=wm
+        if a.collection_graphs:
+            collector.enable_graphs()
         v_max=compute_v_max(env,a.gamma,amp,a.critic_value_clamp)
         config['critic_v_max']=v_max
         print(f'[SuperMimic] Dynamics={wm.dynamics_mode} ({wm.activation}, substep_coeff={wm.substep_coeff:.4f}, '
@@ -257,11 +278,14 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 scan_max_distance=float(scan_sensor.cfg.max_distance),
                 scan_center_idx=center_idx.to(a.device),
             )
+            config['task_model'] = 'analytic proprioception/reward/termination and learned terrain scan'
+            (a.output/'config.json').write_text(json.dumps(config,indent=2))
             print(f'[SuperMimic] Hybrid AMP-Rough imagination enabled: analytic proprio/rewards + learned height_scan ({len(center_idx)} center rays)',flush=True)
         engine=engine_class(wm,policy.actor,norm,critic,heads,amp,features,
                             compile=a.compile,precision=a.precision,horizon=a.horizon,gamma=a.gamma,
                             v_max=v_max,compile_mode=a.compile_mode,
-                            activation_checkpointing=a.activation_checkpointing,**engine_extra)
+                            activation_checkpointing=a.activation_checkpointing,compile_chunk=a.compile_chunk,
+                            graph_safe=a.cuda_graphs,**engine_extra)
         if learned_task:
             names=env.observation_manager._group_obs_term_names['actor']
             sizes=env.observation_manager._group_obs_term_dim['actor']
@@ -271,20 +295,21 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
         discriminator=(DiscriminatorUpdates(amp,features,experts,lr=a.discriminator_lr,
                                             compile=a.compile,compile_mode=a.compile_mode,precision=a.precision)
                        if use_amp else None)
-        opt_wm=build_optimizer(wm,lr=2e-4,optimizer_type=a.optimizer,hidden_style='trunk_hidden',capturable=a.cuda_graphs)
+        opt_wm=build_optimizer(wm,lr=2e-4,optimizer_type=a.optimizer,hidden_style='trunk_hidden',capturable=a.cuda_graphs,
+                               batch_muon=a.wm_batch_muon)
         opt_actor=build_optimizer(policy.actor,lr=a.actor_lr,optimizer_type=a.optimizer,betas=(.9,.95),hidden_style='sequential_inner',capturable=a.cuda_graphs)
         opt_v=build_optimizer(critic,lr=2e-4,optimizer_type=a.optimizer,hidden_style='sequential_inner',capturable=a.cuda_graphs)
         if resume:
             critic.load_state_dict(ck['p4_critic'])
-            opt_wm.load_state_dict(ck['wm_optimizer']);opt_actor.load_state_dict(ck['actor_optimizer'])
-            opt_v.load_state_dict(ck['critic_optimizer'])
+            restore_optimizer(opt_wm,ck['wm_optimizer']);restore_optimizer(opt_actor,ck['actor_optimizer'])
+            restore_optimizer(opt_v,ck['critic_optimizer'])
             if use_amp:
                 discriminator.optimizer.load_state_dict(ck['discriminator_optimizer'])
                 experts.cursor=ck['expert_cursor'];discriminator.updates=ck['discriminator_updates']
             restore_rng(ck['rng'])
             collector.collect(max(a.resume_refill_steps,a.horizon,a.warmup_steps if 'replay' not in ck else 0),start_update)
         else:
-            print('[SuperMimic] Scratch initialization: random networks, no teacher; pretraining world model'+(' and AMP' if use_amp else ''),flush=True)
+            print('[SuperMimic] '+config['initialization']+'; pretraining world model'+(' and AMP' if use_amp else ''),flush=True)
             bootstrap=pretrain(wm,opt_wm,discriminator,collector,train_ids,holdout,
                                a.wm_pretrain_updates,a.wm_batch_size,a.log_every,writer,a.wm_batches,a.wm_microbatch,a.utd,
                                loss_fn=engine.wm_loss,precision=a.precision)
@@ -300,7 +325,7 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
         print(f'[Stats] Metrics are interval means (up to {a.log_every} updates); peak fields are interval maxima.',flush=True)
         def save_checkpoint(step):
             save_started=time.perf_counter()
-            payload={'fast_schema':3,'schema_version':2,'initialization':'scratch','bootstrap':bootstrap,'config':config,'update':step,'actor_updates':actor_updates,
+            payload={'fast_schema':3,'schema_version':2,'initialization':initialization,'bootstrap':bootstrap,'config':config,'update':step,'actor_updates':actor_updates,
                      'model_state_dict':policy.state_dict(),'obs_norm_state_dict':norm.state_dict(),
                      'world_model':wm.state_dict(),'architecture':wm.architecture(),'p4_critic':critic.state_dict(),
                      'amp_normalization':amp.normalization_mode if use_amp else None,'discriminator_updates':discriminator.updates if use_amp else 0,
@@ -328,48 +353,56 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
             (a.output/'training.json').write_text(json.dumps(summary,indent=2,allow_nan=False))
             print(f'[SuperMimic] Bootstrap completed; resume checkpoint: {a.output / "last.pt"}',flush=True)
             return
-        def _run_wm_batches(windows):
-            pairs=[world_model_update(wm,opt_wm,w,engine.wm_loss_and_stats,a.wm_microbatch,return_stats=True) for w in windows]
-            losses=torch.stack([p[0] for p in pairs]).mean()
-            stats=torch.stack([p[1] for p in pairs]).mean(0)
-            return losses,stats
+        timer = StageTimer() if a.profile_stages else None
+
+        def _wm_step(window):
+            return world_model_update(wm, opt_wm, window, engine.wm_loss_and_stats,
+                                      a.wm_microbatch, return_stats=True, timer=timer)
+
+        def run_wm(windows):
+            # PartyMimic replays a single optimizer step for each WM minibatch.
+            # Copy metrics before replay overwrites them, preserving the full mean.
+            losses, stats = [], []
+            for window in windows:
+                loss, groups = wm_step(window)
+                losses.append(loss.clone() if a.cuda_graphs else loss)
+                stats.append(groups.clone() if a.cuda_graphs else groups)
+            return torch.stack(losses).mean(), torch.stack(stats).mean(0)
 
         def _run_actor(starts):
             opt_wm.zero_grad(set_to_none=True);opt_v.zero_grad(set_to_none=True)
             with freeze_parameters(wm,critic,*([amp.discriminator] if use_amp else [])):
                 opt_actor.zero_grad(set_to_none=True)
-                rollout=accumulate_imagination(engine,starts,policy.actor,a.actor_microbatch)
+                rollout=accumulate_imagination(engine,starts,policy.actor,a.actor_microbatch,backward=True,keep_actions=False,timer=timer)
                 grad=torch.nn.utils.clip_grad_norm_(policy.actor.parameters(),1.)
-                torch.nn.utils.clip_grad_value_(policy.actor.parameters(),.1);opt_actor.step()
+                torch.nn.utils.clip_grad_value_(policy.actor.parameters(),.1)
+                with timer.measure('actor_optimizer') if timer else nullcontext():
+                    opt_actor.step()
             return rollout,grad.detach()
 
         def _run_critic(rollout):
             vloss,critic_metrics=update_critic(
                 critic,opt_v,rollout,a.critic_epochs,a.critic_minibatches,
                 return_tensor=True,gamma=a.gamma,lam=a.gae_lambda,return_metrics=True,
-                v_max=v_max,compile_step=a.compile,compile_mode=a.compile_mode)
+                v_max=v_max,compile_step=a.compile,compile_mode=a.compile_mode,update_norm=False)
             return dict(critic_loss=vloss,**critic_metrics)
 
-        def _run_policy_and_critic(starts):
-            rollout,grad=_run_actor(starts)
-            critic_out=_run_critic(rollout)
-            return dict(actor_gradient_norm=grad,
-                        imagined_return=rollout['task_return'].detach(),
-                        recovery_mode_fraction=rollout['recovery_mode_fraction'].detach(),
-                        **critic_out)
-
+        wm_step, run_actor, run_critic = _wm_step, _run_actor, _run_critic
         if a.cuda_graphs:
-            if a.optimizer=='muon':
-                print('[SuperMimic] CUDA Graphs enabled: Muon LR stays fixed at initial value after capture (official SuperMimic behavior).',flush=True)
-            wm_modules=[wm]
-            policy_modules=[policy.actor,norm,wm,critic]+([amp.discriminator,amp.normalizer] if use_amp else [])
-            run_wm=CapturedUpdate(_run_wm_batches,lambda: graph_state(wm_modules,[opt_wm]))
-            run_policy=CapturedUpdate(_run_policy_and_critic,lambda: graph_state(policy_modules,[opt_actor,opt_v]))
-        else:
-            run_wm=_run_wm_batches
-            run_policy=None
+            policy_modules = [policy.actor, norm, wm, critic]
+            if use_amp:
+                policy_modules.extend([amp.discriminator, amp.normalizer])
+            wm_step = CapturedUpdate(_wm_step, lambda: graph_state([wm], [opt_wm]))
+            run_actor = CapturedUpdate(_run_actor, lambda: graph_state(policy_modules, [opt_actor]))
+            run_critic = CapturedUpdate(_run_critic, lambda: graph_state([critic], [opt_v]))
+
+        def train_critic(rollout):
+            # RunningNorm uses a host count and must advance once on every replay.
+            critic.norm.update(rollout['critic_inputs'])
+            return run_critic({k: rollout[k] for k in ('critic_inputs', 'rewards', 'continuations')})
 
         wm_keys=getattr(wm,'replay_keys',DYNAMICS_KEYS)
+        released_warmup = False
         last_primary=None
         for step in range(start_update+1,a.updates+1):
             rate=learning_rate(a.actor_lr,step-1,a.lr_decay_updates)
@@ -387,20 +420,26 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 e0.record()
                 collector.collect(collect_steps,step-1);e1.record()
                 windows=replay.sample_prefix_batches(a.wm_batches,a.wm_batch_size,8,train_ids,wm_keys);e2.record()
-                wm_loss,wm_stats=run_wm(windows);e3.record()
+                wm_loss,wm_stats=run_wm(windows)
+                del windows  # release the full gather before actor allocation
+                e3.record()
                 metrics=discriminator.update(replay,train_ids,min(a.batch_size,a.wm_batch_size),return_tensors=True) if use_amp else {};e4.record()
                 starts=sample_starts(replay,train_ids,heads,a.batch_size,a.horizon);e5.record()
+                rollout,grad = run_actor(starts)
+                e6.record()
+                critic_out = train_critic(rollout)
+                e7.record()
+                policy_out = dict(actor_gradient_norm=grad, imagined_return=rollout['task_return'],
+                                  recovery_mode_fraction=rollout['recovery_mode_fraction'], **critic_out)
                 if a.cuda_graphs:
-                    policy_out=run_policy(starts);e6.record();e7.record()
-                    wm_loss,wm_stats=wm_loss.clone(),wm_stats.clone()
+                    # The captured outputs are overwritten on the next replay.
                     policy_out={k:v.clone() for k,v in policy_out.items()}
-                else:
-                    rollout,grad=_run_actor(starts);e6.record()
-                    critic_out=_run_critic(rollout);e7.record()
-                    policy_out=dict(actor_gradient_norm=grad,
-                                    imagined_return=rollout['task_return'].detach(),
-                                    recovery_mode_fraction=rollout['recovery_mode_fraction'].detach(),
-                                    **critic_out)
+                del rollout, starts
+                if (a.cuda_graphs and not released_warmup and run_actor.captured
+                        and run_critic.captured and wm_step.captured):
+                    # Return transient gather and warmup blocks to Warp once.
+                    torch.cuda.empty_cache()
+                    released_warmup = True
                 timing_events.append((e0,e1,e2,e3,e4,e5,e6,e7))
             else:
                 t0=time.perf_counter();collector.collect(collect_steps,step-1)
@@ -410,7 +449,7 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 t4=time.perf_counter();starts=sample_starts(replay,train_ids,heads,a.batch_size,a.horizon)
                 t5=time.perf_counter()
                 rollout,grad=_run_actor(starts);t6=time.perf_counter()
-                critic_out=_run_critic(rollout);t7=time.perf_counter()
+                critic_out=train_critic(rollout);t7=time.perf_counter()
                 policy_out=dict(actor_gradient_norm=grad,
                                 imagined_return=rollout['task_return'].detach(),
                                 recovery_mode_fraction=rollout['recovery_mode_fraction'].detach(),
@@ -470,6 +509,19 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                                 'actor_gradient_norm_peak':float(matrix[:,keys.index('actor_gradient_norm')].amax()),
                                 'time_collect_ms':t_collect,'time_sample_ms':t_sample,'time_wm_ms':t_wm,
                                 'time_amp_ms':t_amp,'time_policy_ms':t_policy,'time_critic_ms':t_critic}
+                if is_cuda:
+                    latest_metrics.update(peak_allocated_mib=torch.cuda.max_memory_allocated(a.device)/2**20,
+                                          peak_reserved_mib=torch.cuda.max_memory_reserved(a.device)/2**20)
+                if a.collection_graphs:
+                    latest_metrics.update(graph_collect_policy=int(collector.policy_graph.captured),
+                                          graph_collect_stats=int(collector.stats_graph.captured))
+                if a.physics_graph:
+                    latest_metrics['graph_physics'] = int(env.physics_graph.graph is not None)
+                if timer:
+                    latest_metrics.update(timer.flush(n_ev))
+                if a.cuda_graphs:
+                    latest_metrics.update(graph_wm=int(wm_step.captured), graph_actor=int(run_actor.captured),
+                                          graph_critic=int(run_critic.captured))
                 progress(latest_metrics,a.updates,a.terminal_format)
                 last_collection_steps=collector.total_steps
                 if writer is not None:
@@ -482,7 +534,7 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
         checkpointer.wait()
         if last_primary is not None:
             atomic_link_or_copy(last_primary,a.output/'actor_final.pt')
-        summary={'status':'completed','initialization':'scratch','bootstrap':bootstrap,'config':config,
+        summary={'status':'completed','initialization':initialization,'bootstrap':bootstrap,'config':config,
                  'elapsed_seconds':time.perf_counter()-start_time,'collection_steps':collector.total_steps,
                  'peak_cuda_allocated_bytes':torch.cuda.max_memory_allocated(a.device) if is_cuda else 0,
                  'resumed_from_update':ck['update'] if resume else 0,'actor_updates':actor_updates,'resume_episode_boundary_checked':bool(resume),

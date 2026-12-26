@@ -4,6 +4,7 @@ import torch
 from torch.utils.checkpoint import checkpoint
 from .p4 import TASK_KEYS,value_input
 from .state import unpack
+from .imagination import survival_weights
 from .world_model import rollout_loss
 from .normalization import TensorAMPNormalizer
 from supermimic.mdp.amp import body_features
@@ -12,13 +13,14 @@ from supermimic.mdp.amp import body_features
 class FastP4:
     def __init__(self,wm,actor,normalizer,critic,heads,amp,features,
                  compile=False,precision='fp32',horizon=32,gamma=.99,v_max=None,
-                 compile_mode='default',activation_checkpointing=False,chunk_size=8):
+                 compile_mode='default',activation_checkpointing=False,chunk_size=8,compile_chunk=1,graph_safe=False):
         self.wm,self.actor,self.normalizer,self.critic=wm,actor,normalizer,critic
         self.heads,self.amp,self.features=heads,amp,features
         self.precision,self.horizon,self.gamma,self.v_max=precision,horizon,gamma,v_max
         self.compile_mode=compile_mode
         self.activation_checkpointing=bool(activation_checkpointing)
-        self.chunk_size=max(1,int(chunk_size))
+        self.graph_safe=graph_safe
+        self.chunk_size=compile_chunk if compile and compile_chunk>1 else max(1,int(chunk_size))
         self.wm.mlp_dtype=torch.bfloat16 if precision=='bf16' else None
         self.critic.mlp_dtype=self.wm.mlp_dtype
         self._pass_obs_context=bool(getattr(heads,'joint_pos_biased',False))
@@ -29,9 +31,10 @@ class FastP4:
         self.wm_loss_and_stats=self._wm_loss_and_stats
         self.chunk_fn=self._run_chunk
         if compile:
-            # Compile 1-step transition + reward + WM loss (avoids slow 8-step unrolled cold compile
-            # while remaining compatible with 8-step activation checkpointing and CUDA Graphs).
-            self.step=torch.compile(self._step,fullgraph=True,mode=compile_mode)
+            if compile_chunk>1:
+                self.chunk_fn=torch.compile(self._run_chunk,fullgraph=True,mode=compile_mode)
+            else:
+                self.step=torch.compile(self._step,fullgraph=True,mode=compile_mode)
             self.reward=torch.compile(self._reward,fullgraph=True,mode=compile_mode)
             self.wm_loss=torch.compile(self._wm_loss,fullgraph=True,mode=compile_mode)
             self.wm_loss_and_stats=torch.compile(self._wm_loss_and_stats,fullgraph=True,mode=compile_mode)
@@ -123,16 +126,18 @@ class FastP4:
         states=cat(states_chunks);actions=cat(actions_chunks);prevs=cat(prevs_chunks);commands=cat(commands_chunks)
         modes=cat(modes_chunks);timeouts=cat(timeouts_chunks);continuations=cat(conts_chunks);contacts=cat(contacts_chunks)
         rewards,scores=self.reward(states,actions,prevs,commands,modes,timeouts,continuations,contacts)
-        alive=torch.cumprod(continuations,0)
+        alive=survival_weights(continuations,self.graph_safe)
         weights=torch.cat((torch.ones_like(alive[:1]),alive[:-1]),0)
         discounts=self.gamma**torch.arange(self.horizon,device=state.device,dtype=state.dtype)[:,None]
         total=(discounts*weights*rewards).sum(0)
-        commands_all=torch.cat((commands,self.heads.command(state,task)[None]),0)
-        prev_all=torch.cat((prevs,previous[None]),0)
-        all_tasks={k:cat(tasks_chunks[k]).flatten(0,1) for k in TASK_KEYS}
-        all_context=context[None].expand(self.horizon+1,-1,-1).flatten(0,1)
-        x=value_input(self.wm,states.flatten(0,1),prev_all.flatten(0,1),all_context,commands_all.flatten(0,1),all_tasks,self.heads).reshape(self.horizon+1,len(state),-1)
-        value=self.critic(x[-1])
+        terminal=value_input(self.wm,state,previous,context,self.heads.command(state,task),task,self.heads)
+        value=self.critic(terminal)
+        with torch.no_grad():
+            all_tasks={k:cat(tasks_chunks[k])[:-1].flatten(0,1) for k in TASK_KEYS}
+            all_context=context[None].expand(self.horizon,-1,-1).flatten(0,1)
+            inputs=value_input(self.wm,states[:-1].flatten(0,1),prevs.flatten(0,1),all_context,
+                               commands.flatten(0,1),all_tasks,self.heads).reshape(self.horizon,len(state),-1)
+            x=torch.cat((inputs,terminal.detach()[None]),0)
         if self.v_max is not None:
             value=value.clamp(max=self.v_max)
         bootstrap=self.gamma**self.horizon*alive[-1]*value
