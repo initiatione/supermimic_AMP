@@ -289,7 +289,7 @@ class TaskImagination:
             stack(modes_c), stack(timeouts_c), stack(conts_c), stack(contacts_c), stack(rel_h_c),
         )
 
-    def _analytic_reward(self, states, actions, previous, commands, delayed, timeout, cont, contacts, rel_heights):
+    def _analytic_reward(self, states, actions, previous, commands, delayed, timeout, cont, contacts, rel_heights, reference, is_heading_env):
         from supermimic.mdp.amp import body_features
         h, b = actions.shape[:2]
         fk = self.analytic_heads.kin(unpack(states.flatten(0, 1)))
@@ -301,6 +301,9 @@ class TaskImagination:
             flat(states[:-1]), flat(states[1:]), flat(actions), flat(previous), flat(commands),
             flat(delayed), flat(death), flat(contacts), kinematics=next_fk, rel_height=flat(rel_heights),
         )
+        if getattr(self.analytic_heads, 'straight_tracking', False):
+            terms['straight'] = -flat(self.analytic_heads.straight_cost(
+                states, commands, delayed, reference, is_heading_env))
         with torch.autocast('cuda', dtype=torch.bfloat16) if self.precision == 'bf16' else nullcontext():
             reward, score = self.amp.reward(
                 flat(feature[:-1]), flat(feature[1:]), self.analytic_heads.dt * sum(terms.values())
@@ -371,7 +374,8 @@ class TaskImagination:
             contacts = cat(contacts_chunks)
             rel_heights = cat(rel_h_chunks)
             rewards, scores, cost = self.analytic_reward(
-                states, actions, prevs, commands, modes, timeouts, cont, contacts, rel_heights
+                states, actions, prevs, commands, modes, timeouts, cont, contacts, rel_heights,
+                starts['task/heading_target'][:, 0], starts['task/is_heading_env'][:, 0]
             )
             alive = survival_weights(cont, self.graph_safe)
             weights = torch.cat((torch.ones_like(alive[:1]), alive[:-1]), 0)

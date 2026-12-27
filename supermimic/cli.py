@@ -58,6 +58,14 @@ class SuperMimicConfig:
     resume_refill_steps: int = 32
     init_policy: str | None = None
     actor_warmup_updates: int = 0
+    straight_command_share: float | None = None
+    """Chance to request straight travel on eligible training velocity resamples."""
+    heading_hold_weight: float | None = None
+    """Penalty for departing from the initial heading of a straight command."""
+    straight_lateral_weight: float | None = None
+    """Penalty for cross-track velocity during straight commands."""
+    yaw_rate_std: float | None = None
+    """Yaw-rate tracking width in rad/s. Zero keeps the task's angular velocity reward."""
     clearance_weight: float | None = None
     clearance_margin: float | None = None
     clearance_recovery_scale: float | None = None
@@ -165,7 +173,7 @@ def build_arguments(task_id,cfg,log_dir,device):
             'critic_minibatches':agent.algorithm.num_mini_batches,'gamma':agent.algorithm.gamma,
             'gae_lambda':agent.algorithm.lam}
     values.update({k:v for k,v in asdict(sm).items() if k in ('wm_batch_size','buffer_steps','warmup_steps','horizon','wm_batches','wm_pretrain_updates','wm_width','exploration_initial','wm_microbatch','lr_decay_updates','discriminator_lr','compile_mode','compile_chunk','actor_warmup_updates')})
-    for opt_key in ('clearance_weight', 'clearance_margin', 'clearance_recovery_scale',
+    for opt_key in ('straight_command_share', 'heading_hold_weight', 'straight_lateral_weight', 'yaw_rate_std', 'clearance_weight', 'clearance_margin', 'clearance_recovery_scale',
                     'review_share', 'reset_review_share', 'wm_review_share',
                     'scenario_screen_every', 'scenario_screen_batch', 'wm_switch_update', 'wm_late_batches', 'batch_size', 'actor_microbatch', 'exploration_final', 'exploration_decay_updates',
                     'holdout_fraction', 'critic_value_clamp', 'actor_hidden_dims'):

@@ -68,6 +68,28 @@ def _apply_delay_env_reward_mask_only(
   masked_reward = torch.where(delay_env_mask, scaled_reward, torch.zeros_like(reward))
   return masked_reward
 
+def straight_command_mask(command, is_heading_env):
+  """Only direct forward/backward commands, never turns, side steps or standing."""
+  return (~is_heading_env & (command[..., 0].abs() > 0.1)
+          & (command[..., 1].abs() < 1e-5) & (command[..., 2].abs() < 1e-5))
+
+
+def straight_tracking_cost(
+  command, root_quat, root_velocity, reference, is_heading_env,
+  heading_hold_weight, straight_lateral_weight,
+):
+  """Bounded penalties relative to the heading at the start of a straight segment."""
+  straight = straight_command_mask(command, is_heading_env)
+  w, x, y, z = root_quat.unbind(-1)
+  yaw = torch.atan2(2 * (w*z + x*y), 1 - 2 * (y*y + z*z))
+  # Chord distance is continuous across the +/-pi boundary.
+  error_sq = 2 * (1 - torch.cos(yaw - reference))
+  lateral = root_velocity[..., 1] * reference.cos() - root_velocity[..., 0] * reference.sin()
+  hold = heading_hold_weight * (1 - torch.exp(-error_sq / 0.35**2))
+  side = straight_lateral_weight * (1 - torch.exp(-lateral.square() / 0.3**2))
+  return torch.where(straight, hold + side, 0.0)
+
+
 def track_anchor_linear_velocity(
   env: ManagerBasedRlEnv,
   std: float,
@@ -76,6 +98,8 @@ def track_anchor_linear_velocity(
   delay_env_rew_ratio: float = 1.0,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
   anchor_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names=()),
+  heading_hold_weight: float = 0.0,
+  straight_lateral_weight: float = 0.0,
 ) -> torch.Tensor:
   """Reward for tracking the commanded anchor linear velocity.
 
@@ -92,7 +116,25 @@ def track_anchor_linear_velocity(
   )
   lin_vel_error = torch.sum(torch.square(command_xyz_w[:,:3] - asset.data.body_link_lin_vel_w[:, anchor_cfg.body_ids[0], :3]), dim=1)
   reward = torch.exp(-lin_vel_error / std**2)
+  if heading_hold_weight or straight_lateral_weight:
+    term = env.command_manager.get_term(command_name)
+    reward = reward - straight_tracking_cost(
+      command, asset.data.root_link_quat_w, asset.data.root_link_lin_vel_w,
+      term.heading_target, term.is_heading_env, heading_hold_weight, straight_lateral_weight,
+    )
   return _apply_delay_env_reward_scaling(env, reward, mask_delay, delay_env_rew_ratio)
+
+
+def angular_tracking_reward(
+  yaw_error_sq: torch.Tensor,
+  tilt_rate_error_sq: torch.Tensor,
+  std: float,
+  yaw_rate_std: float | None = None,
+) -> torch.Tensor:
+  """Share yaw-rate sensitivity between simulation and differentiable rollouts."""
+  if yaw_rate_std is None:
+    return torch.exp(-(yaw_error_sq + tilt_rate_error_sq) / std**2)
+  return torch.exp(-yaw_error_sq / yaw_rate_std**2 - tilt_rate_error_sq / std**2)
 
 
 def track_anchor_angular_velocity(
@@ -103,11 +145,9 @@ def track_anchor_angular_velocity(
   delay_env_rew_ratio: float = 1.0,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
   anchor_cfg: SceneEntityCfg = SceneEntityCfg("robot", body_names=()),
+  yaw_rate_std: float | None = None,
 ) -> torch.Tensor:
-  """Reward heading error for heading-controlled envs, angular velocity for others.
-
-  The commanded xy angular velocities are assumed to be zero.
-  """
+  """Track commanded yaw rate and suppress roll and pitch rates."""
   asset: Entity = env.scene[asset_cfg.name]
   command = env.command_manager.get_command(command_name)
   assert command is not None, f"Command '{command_name}' not found."
@@ -123,9 +163,7 @@ def track_anchor_angular_velocity(
   )
   ang_vel_xy_error = torch.sum(torch.square(anchor_ang_vel_b[:, :2]), dim=-1)
 
-  total_error = ang_vel_z_error + ang_vel_xy_error
-
-  reward = torch.exp(-total_error / std**2)
+  reward = angular_tracking_reward(ang_vel_z_error, ang_vel_xy_error, std, yaw_rate_std)
   return _apply_delay_env_reward_scaling(env, reward, mask_delay, delay_env_rew_ratio)
 
 def body_ang_vel_xy_l2(

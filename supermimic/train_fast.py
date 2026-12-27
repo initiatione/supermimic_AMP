@@ -28,7 +28,7 @@ from supermimic.core.bootstrap import fit_initial_statistics, pretrain, explorat
 from supermimic.core.logging import progress
 from supermimic.core.batching import world_model_update, accumulate_imagination, learning_rate
 
-DEFAULTS={'clearance_weight':0., 'clearance_margin':0.03, 'clearance_recovery_scale':0.25,
+DEFAULTS={'straight_command_share':0., 'heading_hold_weight':0., 'straight_lateral_weight':0., 'yaw_rate_std':0., 'clearance_weight':0., 'clearance_margin':0.03, 'clearance_recovery_scale':0.25,
           'review_share':0., 'wm_review_share':0., 'reset_review_share':0.,
           'scenario_screen_every':0, 'scenario_screen_batch':128, 'wm_switch_update':0, 'wm_late_batches':4,
           'num_envs':4090,'batch_size':4096,'wm_batch_size':2048,'buffer_steps':256,'warmup_steps':64,
@@ -99,6 +99,17 @@ def arguments(argv=None):
     previous_task=checkpoint['config'].get('task_id','Unitree-G1-AMP-Flat') if checkpoint else 'Unitree-G1-AMP-Flat'
     if checkpoint and a.task is not None and a.task!=previous_task:p.error('Resume task mismatch')
     a.task=a.task or previous_task
+    straight_weights = (a.heading_hold_weight, a.straight_lateral_weight)
+    if not all(0 <= weight < float('inf') for weight in straight_weights):
+        p.error('Straight tracking weights must be finite and nonnegative')
+    if not 0 <= a.straight_command_share <= 1:
+        p.error('straight-command-share must be in [0,1]')
+    if (any(straight_weights) or a.straight_command_share) and '-AMP-' not in a.task:
+        p.error('Straight tracking requires an AMP task')
+    if not np.isfinite(a.yaw_rate_std) or a.yaw_rate_std < 0:
+        p.error('yaw-rate-std must be finite and nonnegative (0 uses task defaults)')
+    if a.yaw_rate_std and '-AMP-' not in a.task:
+        p.error('yaw-rate-std requires an AMP task')
     shares = (a.review_share, a.wm_review_share, a.reset_review_share)
     if a.scenario_screen_every < 0 or a.scenario_screen_batch < 1:
         p.error('Scenario screening needs a nonnegative interval and a positive batch size')
@@ -184,6 +195,20 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
     if env_cfg is None:
         cfg,rl_cfg=configure_defaults(a.task,load_env_cfg(a.task),rl_cfg)
     else:cfg=copy.deepcopy(env_cfg)
+    if a.straight_command_share:
+        from supermimic.adapters.straight_command import StraightPracticeCfg
+        twist = cfg.commands['twist']
+        if not all(lo <= 0 <= hi for lo, hi in (twist.ranges.lin_vel_y, twist.ranges.ang_vel_z)):
+            raise ValueError('Straight practice requires zero lateral velocity and yaw rate in range')
+        cfg.commands['twist'] = StraightPracticeCfg(**vars(twist))
+    track_straight = bool(a.straight_command_share or a.heading_hold_weight or a.straight_lateral_weight)
+    if track_straight:
+        from src.tasks.amp_loco.mdp.rewards import straight_command_mask
+    if a.heading_hold_weight or a.straight_lateral_weight:
+        cfg.rewards['track_anchor_linear_velocity'].params.update(
+            heading_hold_weight=a.heading_hold_weight, straight_lateral_weight=a.straight_lateral_weight)
+    if a.yaw_rate_std:
+        cfg.rewards['track_anchor_angular_velocity'].params['yaw_rate_std'] = a.yaw_rate_std
     apply_encoder_bias_obs_cfg(cfg, bool(a.encoder_bias_obs))
     cfg.seed=a.seed;cfg.scene.num_envs=a.num_envs
     env=CaptureEnv(cfg=cfg,device=a.device)
@@ -379,6 +404,8 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
             start_update=a.wm_pretrain_updates
             if not a.bootstrap_only and a.updates<=start_update:
                 raise ValueError('Total iterations must exceed WM-only startup iterations')
+        if a.straight_command_share:
+            env.command_manager.get_term('twist').enable(train_ids, a.straight_command_share)
         if a.scenario_screen_every:
             from supermimic.core.active_curriculum import ScenarioBank
             review.bank = ScenarioBank(env, review, a.scenario_screen_batch)
@@ -547,6 +574,9 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 metrics.update(review.screen(starts['task/scene'][:, 0], rollout['scene_risk']))
             if a.clearance_weight:
                 metrics['clearance_cost'] = rollout['clearance_cost'].clone()
+            if track_straight:
+                straight = straight_command_mask(starts['task/command'][:, 0], starts['task/is_heading_env'][:, 0])
+                metrics['straight_start_fraction'] = straight.float().mean()
             del rollout, starts
             if not freeze_actor:
                 actor_updates+=1

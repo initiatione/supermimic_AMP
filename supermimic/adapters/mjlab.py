@@ -69,6 +69,31 @@ class CaptureEnv(ManagerBasedRlEnv):
     minimal_labels = False
     skip_terminal_next_task = False
 
+    _straight_counter = None
+
+    def _refresh_straight_reference(self):
+        # Non-heading commands do not use heading_target for control. Store the
+        # segment origin there so replay and the critic retain the same reference.
+        term = self.command_manager.get_term("twist")
+        new_segment = (self.episode_length_buf == 0) | (term.command_counter != self._straight_counter)
+        recovering = self.termination_manager._delay_counters > 0
+        straight = self._straight_mask(term.command, term.is_heading_env)
+        refresh = straight & (new_segment | recovering)
+        term.heading_target.copy_(torch.where(refresh, term.robot.data.heading_w, term.heading_target))
+        self._straight_counter.copy_(torch.where(straight, term.command_counter, -1))
+
+    def reset(self, **kwargs):
+        result = super().reset(**kwargs)
+        linear = self.cfg.rewards.get('track_anchor_linear_velocity')
+        if linear and (linear.params.get('heading_hold_weight') or linear.params.get('straight_lateral_weight')):
+            if self._straight_counter is None:
+                from src.tasks.amp_loco.mdp.rewards import straight_command_mask
+                self._straight_mask = straight_command_mask
+                term = self.command_manager.get_term("twist")
+                self._straight_counter = torch.full_like(term.command_counter, -1)
+            self._refresh_straight_reference()
+        return result
+
     def _reset_idx(self, env_ids=None):
         if self._collecting:
             ids = env_ids.clone()
@@ -98,8 +123,12 @@ class CaptureEnv(ManagerBasedRlEnv):
         self._collecting = True
         try:
             if self.physics_graph is not None:
-                return self.physics_graph.step(self, action)
-            return self.native_step(action)
+                result = self.physics_graph.step(self, action)
+            else:
+                result = self.native_step(action)
+            if self._straight_counter is not None:
+                self._refresh_straight_reference()
+            return result
         finally:
             self._collecting = False
             self.reward_manager.compute = original_compute

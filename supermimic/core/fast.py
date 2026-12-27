@@ -77,7 +77,7 @@ class FastP4:
                 stack(modes_c),stack(timeouts_c),stack(conts_c),stack(contacts_c),
                 *(stack(tasks_c[k]) for k in TASK_KEYS))
 
-    def _reward(self,states,actions,previous,commands,delayed,timeout,cont,contacts):
+    def _reward(self,states,actions,previous,commands,delayed,timeout,cont,contacts,reference,is_heading_env):
         # A single FK on H+1 states supplies both AMP endpoints and all task terms.
         h,b=actions.shape[:2]
         fk=self.heads.kin(unpack(states.flatten(0,1)))
@@ -87,6 +87,8 @@ class FastP4:
         flat=lambda x:x.flatten(0,1)
         terms=self.heads.reward_terms(flat(states[:-1]),flat(states[1:]),flat(actions),flat(previous),flat(commands),
                                      flat(delayed),flat(death),flat(contacts),kinematics=next_fk)
+        if getattr(self.heads, 'straight_tracking', False):
+            terms['straight'] = -flat(self.heads.straight_cost(states, commands, delayed, reference, is_heading_env))
         # Geometry remains FP32 even when MLP matmuls use BF16.
         with self.autocast():
             reward,score=self.amp.reward(flat(feature[:-1]),flat(feature[1:]),self.heads.dt*sum(terms.values()))
@@ -130,7 +132,9 @@ class FastP4:
             return imagined_risk(cat(conts_chunks), cat(modes_chunks), cat(timeouts_chunks))
         states=cat(states_chunks);actions=cat(actions_chunks);prevs=cat(prevs_chunks);commands=cat(commands_chunks)
         modes=cat(modes_chunks);timeouts=cat(timeouts_chunks);continuations=cat(conts_chunks);contacts=cat(contacts_chunks)
-        rewards, scores, cost = self.reward(states,actions,prevs,commands,modes,timeouts,continuations,contacts)
+        rewards, scores, cost = self.reward(
+            states,actions,prevs,commands,modes,timeouts,continuations,contacts,
+            starts['task/heading_target'][:, 0], starts['task/is_heading_env'][:, 0])
         alive=survival_weights(continuations,self.graph_safe)
         weights=torch.cat((torch.ones_like(alive[:1]),alive[:-1]),0)
         discounts=self.gamma**torch.arange(self.horizon,device=state.device,dtype=state.dtype)[:,None]

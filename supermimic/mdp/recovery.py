@@ -19,6 +19,9 @@ def advance_recovery(bad, timeout, enabled, counter, maximum=250):
 
 class RecoveryHeads(VelocityHeads):
     def __init__(self,env):
+        from src.tasks.amp_loco.mdp.rewards import angular_tracking_reward, straight_tracking_cost
+        self.angular_tracking_reward = angular_tracking_reward
+        self.straight_tracking_cost = straight_tracking_cost
         super().__init__(env)
         robot=env.scene['robot']; model=env.sim.mj_model
         self.height=robot.data.default_root_state[0,2].clone()
@@ -38,6 +41,27 @@ class RecoveryHeads(VelocityHeads):
         ang_cfg = rm.get_term_cfg('track_anchor_angular_velocity') if rm is not None and 'track_anchor_angular_velocity' in rm.active_terms else None
         self.lin_vel_std = float(lin_cfg.params.get('std', 1.0)) if lin_cfg is not None else 1.0
         self.ang_vel_std = float(ang_cfg.params.get('std', 3.14)) if ang_cfg is not None else 3.14
+
+        self.yaw_rate_std = ang_cfg.params.get('yaw_rate_std') if ang_cfg is not None else None
+
+        params = lin_cfg.params if lin_cfg is not None else {}
+        self.heading_hold_weight = params.get('heading_hold_weight', 0.)
+        self.straight_lateral_weight = params.get('straight_lateral_weight', 0.)
+        self.straight_tracking = bool(self.heading_hold_weight or self.straight_lateral_weight)
+
+    def straight_cost(self, states, commands, delayed, reference, is_heading_env):
+        """Carry the sampled command origin across all BPTT chunks, including recovery."""
+        # Imagination starts never cross a command refresh. During recovery,
+        # re-anchor to the most recent delayed pose as in CaptureEnv.
+        w, x, y, z = states[1:, :, 3:7].detach().unbind(-1)
+        yaw = torch.atan2(2*(w*z+x*y), 1-2*(y*y+z*z))
+        step = torch.arange(1, len(commands)+1, device=states.device)[:, None]
+        last = (step * delayed.long()).cummax(0).values
+        origin = torch.cat((reference[None], yaw)).gather(0, last)
+        cost = self.straight_tracking_cost(
+            commands, states[1:, :, 3:7], states[1:, :, 7:10],
+            origin, is_heading_env, self.heading_hold_weight, self.straight_lateral_weight)
+        return torch.where(delayed, 0., cost)
 
     def command(self,state,task):
         q=unpack(state).root_quat_wxyz
@@ -76,8 +100,10 @@ class RecoveryHeads(VelocityHeads):
         target=torch.cat((command[:,:2],torch.zeros_like(command[:,:1])),-1)
         linear=torch.exp(-(local-target).square().sum(-1)/(self.lin_vel_std**2))
         body_w=quat_apply_inverse(rotations[:,self.torso],angular[:,self.torso])
-        angular_error=(angular[:,self.torso,2]-command[:,2]).square()+body_w[:,:2].square().sum(-1)
-        tracking=linear+torch.exp(-angular_error/(self.ang_vel_std**2))
+        tracking = linear + self.angular_tracking_reward(
+            (angular[:, self.torso, 2] - command[:, 2]).square(),
+            body_w[:, :2].square().sum(-1), self.ang_vel_std, self.yaw_rate_std,
+        )
         root_w=quat_apply_inverse(s.root_quat_wxyz,s.root_ang_vel_w)
         root_rotation=torch.exp(-root_w[:,:2].square().sum(-1)/3.14**2)
         h=s.root_pos[:,2] if rel_height is None else rel_height
