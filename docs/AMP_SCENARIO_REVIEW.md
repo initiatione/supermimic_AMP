@@ -123,3 +123,28 @@ T800 Rough 从 `actor_32000.pt` 启动，种子 42，64 个环境中留出 8 个
 - `Train/straight_start_fraction` 统计纯直行指令在 Actor 想象起点中的占比，含尚处于延迟恢复的起点。连续随机采样几乎不会恰好得到纯直行指令，当前主要由主动重置提供。未开启主动重置时需检查这个指标。Actor 没有新增绝对航向输入，长期纠偏能力仍需实测。
 
 运行 `python -m supermimic.benchmarks.expert_yaw` 可以复核 T800 行走池中各片段的基座与腰部净偏航。按片段等权平均，4 段正向直行的基座净偏航率为 +0.12°/s，全部 17 段为 −0.88°/s。每段先展开偏航角再用首尾差除以时长，不能用净值代表步态摆动幅度。弧线和原地转向共占行走池 7/17，按 75% 行走、25% 起立的比例折算约占全部专家样本的 30.9%。未改动专家库或判别器采样。
+
+### 直行反馈与策略本身的直行能力
+
+在仓库根目录的 mjlab 环境运行。播放默认关闭反馈。固定直行时可用以下命令，对比时去掉 `--straight-hold True`。
+
+```bash
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+ckpt=runs/t800_flat_yaw05_20261226_215544/joint/actor_10000.pt
+python scripts/play.py EngineAI-T800-AMP-Flat --checkpoint-file "$ckpt" \
+  --command 1,0,0 --straight-hold True --num-envs 1 --start-mode standing
+python -m supermimic.evaluation.straight --checkpoint "$ckpt" \
+  --output "runs/straight_eval_$(date +%Y%m%d_%H%M%S)" --seeds 77 131 217
+```
+
+独立 MuJoCo 播放使用 `scripts/sim2sim.py` 的 `--straight-hold` 开关。无窗口固定直行会输出 `max_abs_lateral_m` 和 `forward_m`。控制器在 ONNX 网络外运行，需要可靠的基座平面位置与航向估计。每段直行记录起点和朝向，根据横向位移和航向误差修正侧向速度和转速，限制在 ±0.65 m/s 和 ±1 rad/s。倒退时翻转位移对应的转向修正。转弯、侧移、停止后重新直行会重新锁定基准线。仿真验证使用真值位姿，未验证实机定位误差。
+
+T800 Flat 同一份偏航容差 0.5 的第 10000 轮权重，从站姿开始。每档 3 个评估种子，各 8 个环境，20 秒无推力，关闭观测噪声。两组各 72 次均未提前终止。表内偏移为每次最大绝对横向位移的均值，前进为沿初始方向的净位移。
+
+| 目标速度 | 原策略偏移 | 开启反馈偏移 | 原策略前进 | 开启反馈前进 |
+|---|---:|---:|---:|---:|
+| 0.5 m/s | 3.71 m | 0.112 m | 5.25 m | 7.66 m |
+| 1.0 m/s | 8.37 m | 0.139 m | 13.06 m | 17.98 m |
+| 1.5 m/s | 9.47 m | 0.136 m | 20.60 m | 25.82 m |
+
+训练可独立追加 `--straight-command-share 0.30`（默认 0）。预训练或回填后，训练分区普通速度指令重采样时按此概率保留纵向速度并将横向速度和偏航角速度置零。保留站立、航向模式、留出分区以及主动课程指定的目标。训练不注入播放反馈。比较策略本身时应使用评估输出的 `raw` 组，单独报告 `hold` 组。

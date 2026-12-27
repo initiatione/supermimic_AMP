@@ -56,6 +56,8 @@ class PlayConfig:
   """Optional fixed terrain difficulty in [0.0, 1.0] (e.g. 0.5 or 1.0)."""
   command: str | None = None
   """Optional fixed velocity command 'vx,vy,wz' (e.g. '0.8,0,0'), disabling random resampling."""
+  straight_hold: bool = False
+  """Hold the starting line of a straight --command using simulated position and yaw."""
   heading_deg: float | None = None
   """Optional closed-loop target heading in degrees (e.g. 0.0 for +X); enables heading_command P-control for wz."""
   heading_kp: float = 1.0
@@ -65,6 +67,13 @@ class PlayConfig:
 
 
 def _apply_play_overrides(env_cfg, cfg: PlayConfig) -> None:
+  if cfg.straight_hold:
+    from supermimic.adapters.straight_command import StraightCommandCfg
+    twist = env_cfg.commands.get("twist")
+    if cfg.command is None or cfg.heading_deg is not None or not isinstance(twist, UniformVelocityCommandCfg):
+      raise ValueError("--straight-hold requires a fixed twist --command without --heading-deg")
+    env_cfg.commands["twist"] = StraightCommandCfg(**vars(twist))
+
   if cfg.terrain != "all":
     terrain = env_cfg.scene.terrain
     tg = terrain.terrain_generator if terrain is not None else None
@@ -107,6 +116,8 @@ def _apply_play_overrides(env_cfg, cfg: PlayConfig) -> None:
           vx, vy, wz = (float(x) for x in raw)
         else:
           vx, vy, wz = (float(x) for x in cfg.command)
+        if cfg.straight_hold and (abs(vx) <= .1 or abs(vy) >= 1e-5 or abs(wz) >= 1e-5):
+          raise ValueError("--straight-hold expects a straight command such as 1,0,0")
         twist.resampling_time_range = (1e9, 1e9)
         twist.rel_standing_envs = 0.0
         twist.ranges.lin_vel_x = (vx, vx)

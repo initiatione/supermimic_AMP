@@ -18,10 +18,10 @@ def fixed_recovery_frames():
     return path, data, frames
 
 
-def initialize_scenarios(env, data, frames):
+def initialize_scenarios(env, data, frames, commands=COMMANDS):
     robot = env.scene['robot']
     device = env.device
-    nv = len(COMMANDS)
+    nv = len(commands)
     ids = torch.arange(env.num_envs, device=device)
     pose = robot.data.default_root_state[:, :7].clone()
     pose[:, :3] += env.scene.env_origins
@@ -44,7 +44,7 @@ def initialize_scenarios(env, data, frames):
     env.termination_manager._delay_env_mask[:] = torch.arange(env.num_envs, device=device) >= nv
     command = env.command_manager.get_term('twist')
     command.command.zero_()
-    command.command[:nv] = to_tensor(COMMANDS)
+    command.command[:nv] = to_tensor(commands)
     command.time_left.fill_(1e9)
     command.is_heading_env.zero_(); command.is_standing_env.zero_()
     env.scene.write_data_to_sim()

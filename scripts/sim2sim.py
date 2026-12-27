@@ -188,7 +188,8 @@ class ImaginedRollout:
             sim.data.qpos[sim.qadr],
             sim.data.qvel[sim.vadr],
         )).astype(np.float32)
-        return state_np, sim.history.copy(), sim.command.copy(), sim.data.qpos.copy()
+        # The preview starts with the command actually seen by the policy.
+        return state_np, sim.history.copy(), sim.history[-1, 6:9].copy(), sim.data.qpos.copy()
 
     def update_from_snapshot(self, snap, sim):
         if snap is None:
@@ -246,7 +247,7 @@ class ImaginedRollout:
 
 
 class Simulator:
-    def __init__(self, policy, command, reflect=False):
+    def __init__(self, policy, command, reflect=False, straight_hold=False):
         policy = Path(policy).resolve()
         metadata = json.loads(policy.with_suffix('.json').read_text())
         if metadata['schema_version'] != 1:
@@ -292,6 +293,12 @@ class Simulator:
         if self.obs_dim != 4 * (9 + 3 * len(self.names)) or self.action_dim != len(self.names):
             raise ValueError(f'Unexpected ONNX shape {in_shape} -> {out_shape} for {len(self.names)} joints')
         self.command = np.asarray(command, dtype=np.float32)
+        self.hold = None
+        self.last_control_time = None
+        if straight_hold:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            from supermimic.straight import StraightHold
+            self.hold = StraightHold(np)
         self.previous_action = np.zeros(self.action_dim, dtype=np.float32)
         self.history = None
         self.pelvis = self.model.body(metadata.get('pelvis_body', 'pelvis')).id
@@ -302,8 +309,14 @@ class Simulator:
 
     def observation(self):
         rotation = self.data.xmat[self.pelvis].reshape(3, 3)
+        command = self.command
+        if self.hold is not None:
+            yaw = np.arctan2(rotation[1, 0], rotation[0, 0])
+            reset = self.last_control_time is not None and self.data.time < self.last_control_time
+            command = self.hold(command, self.data.xpos[self.pelvis, :2], yaw, reset=reset)
+            self.last_control_time = self.data.time
         frame = np.concatenate((self.data.sensor('imu_ang_vel').data,
-                                rotation.T @ np.array([0., 0., -1.]), self.command,
+                                rotation.T @ np.array([0., 0., -1.]), command,
                                 self.data.qpos[self.qadr] - self.default_q,
                                 self.data.qvel[self.vadr], self.previous_action)).astype(np.float32)
         if self.history is None:
@@ -450,6 +463,8 @@ def main():
     parser.add_argument('--policy', type=Path, required=True, help='ONNX policy with adjacent JSON and scene ZIP')
     parser.add_argument('--viewer', choices=['native', 'none'], default='native')
     parser.add_argument('--duration', type=float, default=None, help='Seconds to run (0 = until window closed; default: 0 for native, 60 for none)')
+    parser.add_argument('--straight-hold', action='store_true',
+                        help='Use simulated position and heading feedback during straight commands')
     parser.add_argument('--command', type=float, nargs=3, default=[0.5, 0., 0.], metavar=('VX', 'VY', 'WZ'))
     parser.add_argument('--checkpoint', type=Path, help='Optional WMRL .pt checkpoint to render imagined trajectory')
     parser.add_argument('--horizon', type=int, default=24, help='Imagined rollout horizon in policy steps')
@@ -471,7 +486,15 @@ def main():
         args.duration = 0.0 if args.viewer == 'native' else 60.0
     if args.duration < 0 or (args.viewer == 'none' and args.duration == 0):
         parser.error('--duration must be positive (or 0 in native viewer mode)')
-    sim = Simulator(args.policy, args.command, reflect=args.reflect)
+    sim = Simulator(args.policy, args.command, reflect=args.reflect, straight_hold=args.straight_hold)
+    measure_line = (args.viewer == 'none' and abs(args.command[0]) > .1
+                    and max(abs(args.command[1]), abs(args.command[2])) < 1e-5)
+    if measure_line:
+        start_xy = sim.data.xpos[sim.pelvis, :2].copy()
+        axis = sim.data.xmat[sim.pelvis].reshape(3, 3)[:2, 0].copy()
+        axis /= np.linalg.norm(axis)
+        lateral_axis = np.array([-axis[1], axis[0]])
+        max_offset = 0.
     imagined = (
         ImaginedRollout(args.checkpoint, sim, horizon=args.horizon, ghost_simple=args.ghost_simple)
         if args.checkpoint else None
@@ -600,6 +623,9 @@ def main():
                         imagined=imagined,
                         show_imagined=show_imagined[0],
                     )
+            if measure_line:
+                delta = sim.data.xpos[sim.pelvis, :2] - start_xy
+                max_offset = max(max_offset, abs(float(delta @ lateral_axis)))
             heights.append(float(sim.data.xpos[sim.pelvis, 2]))
             velocity = np.empty(6)
             mujoco.mj_objectVelocity(sim.model, sim.data, mujoco.mjtObj.mjOBJ_BODY, sim.torso, velocity, 0)
@@ -674,13 +700,15 @@ def main():
             subprocess.run(cmd, check=True)
         finally:
             trace_path.unlink(missing_ok=True)
-    result = dict(policy=str(args.policy.resolve()), command=args.command,
+    result = dict(policy=str(args.policy.resolve()), command=args.command, straight_hold=args.straight_hold,
                   simulated_seconds=len(heights) * sim.dt, wall_seconds=time.perf_counter() - start,
                   min_pelvis_height=min(heights, default=None), final_pelvis_height=heights[-1] if heights else None,
                   below_05m_fraction=float(np.mean(np.array(heights) < .5)) if heights else None,
                   velocity_xy_rmse=float(np.sqrt(np.mean(errors))) if errors else None,
                   action_abs_max=max(peaks, default=None), physics='native_mujoco_cpu',
                   initialization='nominal_pose', randomization=False)
+    if measure_line and heights:
+        result.update(max_abs_lateral_m=max_offset, forward_m=float(delta @ axis))
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, indent=2) + '\n')
