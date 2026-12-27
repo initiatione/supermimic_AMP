@@ -28,7 +28,7 @@ from supermimic.core.bootstrap import fit_initial_statistics, pretrain, explorat
 from supermimic.core.logging import progress
 from supermimic.core.batching import world_model_update, accumulate_imagination, learning_rate
 
-DEFAULTS={'straight_command_share':0., 'heading_hold_weight':0., 'straight_lateral_weight':0., 'yaw_rate_std':0., 'clearance_weight':0., 'clearance_margin':0.03, 'clearance_recovery_scale':0.25,
+DEFAULTS={'flat_skills':'off', 'straight_command_share':0., 'heading_hold_weight':0., 'straight_lateral_weight':0., 'yaw_rate_std':0., 'clearance_weight':0., 'clearance_margin':0.03, 'clearance_recovery_scale':0.25,
           'review_share':0., 'wm_review_share':0., 'reset_review_share':0.,
           'scenario_screen_every':0, 'scenario_screen_batch':128, 'wm_switch_update':0, 'wm_late_batches':4,
           'num_envs':4090,'batch_size':4096,'wm_batch_size':2048,'buffer_steps':256,'warmup_steps':64,
@@ -99,6 +99,16 @@ def arguments(argv=None):
     previous_task=checkpoint['config'].get('task_id','Unitree-G1-AMP-Flat') if checkpoint else 'Unitree-G1-AMP-Flat'
     if checkpoint and a.task is not None and a.task!=previous_task:p.error('Resume task mismatch')
     a.task=a.task or previous_task
+    if a.flat_skills not in ('off', 'mix', 'balanced', 'tracking', 'joint'):
+        p.error('flat-skills: off, mix, balanced, tracking, joint')
+    if a.flat_skills == 'joint' and a.reset_sampling != 'return':
+        p.error('Joint recovery requires return-based reset bins')
+    if a.flat_skills != 'off':
+        if not a.task.endswith('-AMP-Flat'):
+            p.error('Flat skills require AMP Flat')
+        if any((a.straight_command_share, a.review_share, a.wm_review_share,
+                a.reset_review_share, a.scenario_screen_every)):
+            p.error('Flat skills replace straight-only and failure-based sampling')
     straight_weights = (a.heading_hold_weight, a.straight_lateral_weight)
     if not all(0 <= weight < float('inf') for weight in straight_weights):
         p.error('Straight tracking weights must be finite and nonnegative')
@@ -195,13 +205,13 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
     if env_cfg is None:
         cfg,rl_cfg=configure_defaults(a.task,load_env_cfg(a.task),rl_cfg)
     else:cfg=copy.deepcopy(env_cfg)
-    if a.straight_command_share:
+    if a.straight_command_share or a.flat_skills != 'off':
         from supermimic.adapters.straight_command import StraightPracticeCfg
         twist = cfg.commands['twist']
         if not all(lo <= 0 <= hi for lo, hi in (twist.ranges.lin_vel_y, twist.ranges.ang_vel_z)):
             raise ValueError('Straight practice requires zero lateral velocity and yaw rate in range')
         cfg.commands['twist'] = StraightPracticeCfg(**vars(twist))
-    track_straight = bool(a.straight_command_share or a.heading_hold_weight or a.straight_lateral_weight)
+    track_straight = bool(a.flat_skills != 'off' or a.straight_command_share or a.heading_hold_weight or a.straight_lateral_weight)
     if track_straight:
         from src.tasks.amp_loco.mdp.rewards import straight_command_mask
     if a.heading_hold_weight or a.straight_lateral_weight:
@@ -404,6 +414,27 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
             start_update=a.wm_pretrain_updates
             if not a.bootstrap_only and a.updates<=start_update:
                 raise ValueError('Total iterations must exceed WM-only startup iterations')
+        skills = recovery_skills = None
+        if a.flat_skills != 'off':
+            from supermimic.core.flat_skills import FlatSkills
+            term = env.command_manager.get_term('twist')
+            skills = term.skills = FlatSkills(term, train_ids, a.flat_skills)
+            if resume:
+                skills.error.copy_(ck['flat_error'])
+                skills.counts.copy_(ck['flat_counts'])
+            if a.flat_skills in ('tracking', 'joint'):
+                collector.flat_skills = skills
+            if a.flat_skills == 'joint':
+                from supermimic.core.flat_skills import RecoverySkills
+                if active_sampler is None or 'recovery' not in active_sampler.samplers:
+                    raise ValueError('Joint recovery requires a fallen motion library')
+                bins = active_sampler.samplers['recovery'].bin_count
+                height = .8 if heads.is_t800 else .55
+                recovery_skills = RecoverySkills(env, train_ids, bins, height)
+                if resume:
+                    recovery_skills.stats.copy_(ck['getup_stats'])
+                    recovery_skills.refresh()
+                env.recovery_skills = collector.recovery_skills = recovery_skills
         if a.straight_command_share:
             env.command_manager.get_term('twist').enable(train_ids, a.straight_command_share)
         if a.scenario_screen_every:
@@ -443,6 +474,10 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                     payload['scenario_reset_totals'] = review.resets.totals.clone()
                 if review.bank is not None:
                     payload['scenario_bank'] = review.bank.state_dict()
+            if skills is not None:
+                payload.update(flat_error=skills.error.clone(), flat_counts=skills.counts.clone())
+            if recovery_skills is not None:
+                payload['getup_stats'] = recovery_skills.stats.clone()
             primary=a.output/f'{a.checkpoint_prefix}_{step}.pt'
             checkpointer.save(payload,primary,a.output/'last.pt')
             mode='queued async' if a.async_checkpoint else 'saved'
@@ -539,7 +574,7 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 del windows  # release the full gather before actor allocation
                 e3.record()
                 metrics=discriminator.update(replay,train_ids,min(a.batch_size,a.wm_batch_size),return_tensors=True) if use_amp else {};e4.record()
-                starts=sample_starts(replay,train_ids,heads,a.batch_size,a.horizon,review);e5.record()
+                starts=sample_starts(replay,train_ids,heads,a.batch_size,a.horizon,review,focus_getup=recovery_skills is not None);e5.record()
                 rollout,grad = _run_actor(starts, True) if freeze_actor else run_actor(starts)
                 e6.record()
                 critic_out = train_critic(rollout)
@@ -561,7 +596,7 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 t1=time.perf_counter();windows=replay.sample_prefix_batches(wm_batches,a.wm_batch_size,8,train_ids,wm_keys,review=review)
                 t2=time.perf_counter();wm_loss,wm_stats=run_wm(windows)
                 t3=time.perf_counter();metrics=discriminator.update(replay,train_ids,min(a.batch_size,a.wm_batch_size),return_tensors=True) if use_amp else {}
-                t4=time.perf_counter();starts=sample_starts(replay,train_ids,heads,a.batch_size,a.horizon,review)
+                t4=time.perf_counter();starts=sample_starts(replay,train_ids,heads,a.batch_size,a.horizon,review,focus_getup=recovery_skills is not None)
                 t5=time.perf_counter()
                 rollout,grad=_run_actor(starts,freeze_actor=freeze_actor);t6=time.perf_counter()
                 critic_out=train_critic(rollout);t7=time.perf_counter()
@@ -653,6 +688,10 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 if a.reset_review_share:
                     pending_first = review.resets.active & (env.episode_length_buf == 0)
                     latest_metrics['scene_reset_pending'] = int(pending_first.sum())
+                if skills is not None:
+                    latest_metrics.update(skills.metrics())
+                if recovery_skills is not None:
+                    latest_metrics.update(recovery_skills.metrics())
                 progress(latest_metrics,a.updates,a.terminal_format)
                 last_collection_steps=collector.total_steps
                 if writer is not None:

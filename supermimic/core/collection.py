@@ -15,6 +15,8 @@ class OnlineCollection:
         self.statistics_ids = statistics_ids
         self.return_sampler = return_sampler
         self.review = None
+        self.flat_skills = None
+        self.recovery_skills = None
         if statistics_ids is None:
             self._all_stats = False
             self._stats_idx = None
@@ -76,6 +78,10 @@ class OnlineCollection:
                 # env.step can install the next episode's target before returning.
                 target = self.review.resets.target.clone() if self.review.resets is not None else None
             transition = self.collector.step(action)
+            if self.recovery_skills is not None:
+                self.recovery_skills.observe(self.env, transition)
+            if self.flat_skills is not None:
+                self.flat_skills.observe(transition)
             if self.review is not None:
                 self.review.observe(terrain, transition, target)
             if self.return_sampler is not None:

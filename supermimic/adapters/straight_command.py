@@ -46,6 +46,7 @@ class StraightPracticeCfg(UniformVelocityCommandCfg):
 
 class StraightPractice(UniformVelocityCommand):
     train_mask = None
+    skills = None
 
     def enable(self, train_ids, share):
         self.train_mask = torch.zeros_like(self.is_heading_env)
@@ -54,6 +55,9 @@ class StraightPractice(UniformVelocityCommand):
 
     def _resample_command(self, env_ids):
         super()._resample_command(env_ids)
+        if self.skills is not None:
+            self.skills.sample(self, env_ids)
+            return
         if self.train_mask is None:
             return
         # Keep the original longitudinal speed distribution. Explicit scenario

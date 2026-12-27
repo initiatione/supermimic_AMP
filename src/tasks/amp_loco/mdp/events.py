@@ -212,6 +212,12 @@ class MotionResetManager:
         if probs is not None:
             from supermimic.core.reset_sampling import sample_frames_from_bins
             idx, bins = sample_frames_from_bins(probs, total_frames, num_reset)
+            practice = getattr(env, "recovery_skills", None)
+            if practice is not None and pool_id == 1:
+                use = practice.train[env_ids] & (torch.rand(num_reset, device=env.device) < .5)
+                extra, extra_bins = sample_frames_from_bins(practice.probs, total_frames, num_reset)
+                idx = torch.where(use, extra, idx)
+                bins = torch.where(use, extra_bins, bins)
         else:
             idx = torch.randint(0, total_frames, (num_reset,), device=env.device)
             bins = None

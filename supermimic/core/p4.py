@@ -16,7 +16,7 @@ def value_input(wm,state,previous,context,command,task,heads):
     return torch.cat((critic_input(wm,state,previous,context,command),extra),-1)
 
 
-def sample_starts(replay,ids,heads,batch=128,horizon=8,review=None):
+def sample_starts(replay,ids,heads,batch=128,horizon=8,review=None,focus_getup=False):
     # Imagination needs one real initial state, not H future surviving transitions.
     # Requiring a surviving real window silently excludes pre-fall states.
     valid_1, envs_t = replay._valid_mask(1, ids)
@@ -35,7 +35,13 @@ def sample_starts(replay,ids,heads,batch=128,horizon=8,review=None):
     if review is not None and review.share:
         priority = review.weights if review.weights is not None else review.priority(horizon)
     age_parts, col_parts = [], []
-    for mask, count in ((eff_rec, n_rec), (eff_norm, n_norm)):
+    pools = [(eff_rec, n_rec), (eff_norm, n_norm)]
+    if focus_getup:
+        delay = replay.storage['task/recovery_counter'][rows[:, None], envs_t[None, :]]
+        rising = good & rec & (delay > 0)
+        rising = torch.where(rising.any(), rising, eff_rec)
+        pools[:1] = [(rising, n_rec // 2), (eff_rec, n_rec - n_rec // 2)]
+    for mask, count in pools:
         if count <= 0:
             continue
         ages_p, cols_p = _sample_mask_2d(mask, count if priority is None else 2 * count)
