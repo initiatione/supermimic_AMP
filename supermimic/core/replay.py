@@ -200,7 +200,7 @@ class SequenceReplay:
         out['_env_ids'], out['_start_ages'] = envs.clone(), ages.clone()
         return out
 
-    def sample_prefix(self, batch_size, horizon, env_ids, keys=None, generator=None):
+    def sample_prefix(self, batch_size, horizon, env_ids, keys=None, generator=None, *, review=None, batches=1):
         """Keep terminal prefixes, masking everything after a reset or invalid step.
 
         Unlike strict contiguous samples this retains states just before failure,
@@ -212,8 +212,13 @@ class SequenceReplay:
         valid_avail = valid_1[: self.size - horizon + 1]
         if not valid_avail.is_cuda and not bool(valid_avail.any()):
             raise ValueError('No valid prefix starts')
-        ages, env_col = _sample_mask_2d(valid_avail, batch_size, generator=generator)
+        if review is not None and review.wm_share:
+            ages, env_col = review.wm_indices(self, valid_avail, envs, batches, batch_size // batches, generator)
+        else:
+            ages, env_col = _sample_mask_2d(valid_avail, batch_size, generator=generator)
         chosen_envs = envs[env_col]
+        if review is not None and review.resets is not None:
+            review.resets.wm_fraction = self.storage['task/reviewed'][self.rows(ages), chosen_envs].float().mean()
         out = self.gather(ages, chosen_envs, horizon, keys)
         rows = self.rows(ages[:, None] + torch.arange(horizon, device=self.device))
         valid = self.storage['dynamics_valid'][rows, chosen_envs[:, None]]
@@ -232,9 +237,10 @@ class SequenceReplay:
             out[key] = torch.where(mask.reshape(shape), out[key], out[key][:, :1])
         return out
 
-    def sample_prefix_batches(self, num_batches, batch_size, horizon, env_ids, keys=None, generator=None):
+    def sample_prefix_batches(self, num_batches, batch_size, horizon, env_ids, keys=None, generator=None, *, review=None):
         """Sample ``num_batches`` prefix windows in one fused gather & mask pass."""
-        big = self.sample_prefix(num_batches * batch_size, horizon, env_ids, keys, generator=generator)
+        big = self.sample_prefix(num_batches * batch_size, horizon, env_ids, keys, generator=generator,
+                                 review=review, batches=num_batches)
         reshaped = {k: v.reshape(num_batches, batch_size, *v.shape[1:]) for k, v in big.items()}
         return [{k: v[i] for k, v in reshaped.items()} for i in range(num_batches)]
 

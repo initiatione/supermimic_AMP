@@ -73,9 +73,11 @@ class OnlineCollection:
                 action = action + self.action_noise * torch.randn_like(action)
             if self.review is not None:
                 terrain = self.review.terrain_bin()
+                # env.step can install the next episode's target before returning.
+                target = self.review.resets.target.clone() if self.review.resets is not None else None
             transition = self.collector.step(action)
             if self.review is not None:
-                self.review.observe(terrain, transition)
+                self.review.observe(terrain, transition, target)
             if self.return_sampler is not None:
                 self.return_sampler.observe_step(transition.reward, transition.terminated, transition.truncated)
             packed = pack(transition.state), pack(transition.next_state)

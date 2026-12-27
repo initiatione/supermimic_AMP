@@ -94,11 +94,19 @@ class ScenarioTests(unittest.TestCase):
         from supermimic.train_fast import arguments
         for task in ('Unitree-G1-AMP-Flat', 'EngineAI-T800-AMP-Rough'):
             cfg = TrainConfig.from_task(task)
-            for weight, share in ((0., 0.), (1., 0.), (0., .5), (1., .5)):
+            for weight, share, wm, reset in ((0., 0., 0., 0.), (1., 0., 0., 0.),
+                    (0., .5, 0., 0.), (0., 0., .2, 0.), (0., 0., 0., .15), (1., .5, .2, .15)):
                 cfg.supermimic.clearance_weight = weight
                 cfg.supermimic.review_share = share
+                cfg.supermimic.wm_review_share = wm
+                cfg.supermimic.reset_review_share = reset
+                every = 50 if wm or reset else 0
+                cfg.supermimic.scenario_screen_every = every
+                cfg.supermimic.scenario_screen_batch = 48
                 cfg.supermimic.wm_switch_update = 3000
                 cfg.supermimic.wm_late_batches = 6
                 args, _ = arguments(build_arguments(task, cfg, Path('/tmp/cli-only'), 'cuda:0'))
                 self.assertEqual((args.clearance_weight, args.review_share), (weight, share))
+                self.assertEqual((args.wm_review_share, args.reset_review_share), (wm, reset))
+                self.assertEqual((args.scenario_screen_every, args.scenario_screen_batch), (every, 48))
                 self.assertEqual((args.wm_switch_update, args.wm_late_batches), (3000, 6))

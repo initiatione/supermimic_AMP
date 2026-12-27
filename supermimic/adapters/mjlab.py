@@ -79,6 +79,9 @@ class CaptureEnv(ManagerBasedRlEnv):
             # and stale terminal ray casts must never become prediction targets.
             self.terminal_snapshot = (ids, state, task)
         super()._reset_idx(env_ids)
+        practice = getattr(self, 'scenario_resets', None)
+        if practice is not None:
+            practice.apply_command(env_ids)
 
     def native_step(self, action):
         return super().step(action)

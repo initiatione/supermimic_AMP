@@ -31,13 +31,15 @@ def sample_starts(replay,ids,heads,batch=128,horizon=8,review=None):
     eff_norm = torch.where((good & ~rec).any(), good & ~rec, good)
     n_rec = int(0.4 * batch)
     n_norm = batch - n_rec
-    priority = review.priority(horizon) if review is not None else None
+    priority = None
+    if review is not None and review.share:
+        priority = review.weights if review.weights is not None else review.priority(horizon)
     age_parts, col_parts = [], []
     for mask, count in ((eff_rec, n_rec), (eff_norm, n_norm)):
         if count <= 0:
             continue
-        ages_p, cols_p = _sample_mask_2d(mask, count if review is None else 2 * count)
-        if review is not None:
+        ages_p, cols_p = _sample_mask_2d(mask, count if priority is None else 2 * count)
+        if priority is not None:
             scene = replay.storage['task/scene'][rows[ages_p], envs_t[cols_p]]
             idx = review.select(scene, priority, count)
             ages_p, cols_p = ages_p[idx], cols_p[idx]
@@ -46,4 +48,7 @@ def sample_starts(replay,ids,heads,batch=128,horizon=8,review=None):
     chosen_ages = age_parts[0] if len(age_parts) == 1 else torch.cat(age_parts, dim=0)
     chosen_cols = col_parts[0] if len(col_parts) == 1 else torch.cat(col_parts, dim=0)
     keys = START_KEYS if review is None else START_KEYS + ['task/scene']
-    return replay.gather(chosen_ages, envs_t[chosen_cols], 1, keys)
+    chosen_envs = envs_t[chosen_cols]
+    if review is not None and review.resets is not None:
+        review.resets.actor_fraction = replay.storage['task/reviewed'][rows[chosen_ages], chosen_envs].float().mean()
+    return replay.gather(chosen_ages, chosen_envs, 1, keys)

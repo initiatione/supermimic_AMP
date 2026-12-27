@@ -29,7 +29,8 @@ from supermimic.core.logging import progress
 from supermimic.core.batching import world_model_update, accumulate_imagination, learning_rate
 
 DEFAULTS={'clearance_weight':0., 'clearance_margin':0.03, 'clearance_recovery_scale':0.25,
-          'review_share':0., 'wm_switch_update':0, 'wm_late_batches':4,
+          'review_share':0., 'wm_review_share':0., 'reset_review_share':0.,
+          'scenario_screen_every':0, 'scenario_screen_batch':128, 'wm_switch_update':0, 'wm_late_batches':4,
           'num_envs':4090,'batch_size':4096,'wm_batch_size':2048,'buffer_steps':256,'warmup_steps':64,
           'horizon':32,'utd':.4,'wm_batches':10,'critic_epochs':5,'critic_minibatches':4,
           'wm_pretrain_updates':500,'wm_width':2048,'exploration_initial':.1,'exploration_final':.01,'exploration_decay_updates':10000,
@@ -98,10 +99,15 @@ def arguments(argv=None):
     previous_task=checkpoint['config'].get('task_id','Unitree-G1-AMP-Flat') if checkpoint else 'Unitree-G1-AMP-Flat'
     if checkpoint and a.task is not None and a.task!=previous_task:p.error('Resume task mismatch')
     a.task=a.task or previous_task
-    if not (0 <= a.review_share < 1 and 0 <= a.clearance_recovery_scale <= 1
+    shares = (a.review_share, a.wm_review_share, a.reset_review_share)
+    if a.scenario_screen_every < 0 or a.scenario_screen_batch < 1:
+        p.error('Scenario screening needs a nonnegative interval and a positive batch size')
+    if a.scenario_screen_every and not any(shares):
+        p.error('Enable at least one review consumer for scenario screening')
+    if not (all(0 <= x < 1 for x in shares) and 0 <= a.clearance_recovery_scale <= 1
             and 0 <= a.clearance_weight < float('inf') and 0 < a.clearance_margin < float('inf')):
         p.error('Check review share [0,1), recovery scale [0,1], weight >= 0 and margin > 0')
-    if (a.review_share or a.clearance_weight) and '-AMP-' not in a.task:
+    if (any(shares) or a.clearance_weight) and '-AMP-' not in a.task:
         p.error('Leg clearance and scenario review require an AMP task')
     if a.wm_switch_update < 0 or a.wm_late_batches < 1:
         p.error('WM switch update must be nonnegative and late batches positive')
@@ -214,8 +220,11 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
         experts=features.experts(motion_dir,a.device,heads.dt) if use_amp else None
         model_class=TaskWorldModel if learned_task else WorldModel
         allowed_keys=(set(getattr(model_class,'replay_keys',DYNAMICS_KEYS))|set(START_KEYS)) if a.slim_replay else None
-        if a.review_share and allowed_keys is not None:
+        use_review = bool(a.review_share or a.wm_review_share or a.reset_review_share)
+        if use_review and allowed_keys is not None:
             allowed_keys.add('task/scene')
+            if a.reset_review_share:
+                allowed_keys.add('task/reviewed')
         if resume:
             wm=model_class(**ck['architecture']).to(a.device);wm.load_state_dict(ck['world_model'])
             replay=(SequenceReplay.from_state_dict(ck['replay'],a.device) if 'replay' in ck
@@ -240,9 +249,12 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
             start_update,a.exploration_initial,a.exploration_final,a.exploration_decay_updates),
             statistics_ids=train_ids,context_mode=a.context_mode,return_sampler=active_sampler)
         review = None
-        if a.review_share:
+        if use_review:
             from supermimic.core.scenario import ScenarioReview
-            review = collector.review = ScenarioReview(env, train_ids, a.review_share)
+            review = collector.review = ScenarioReview(env, train_ids, a.review_share, a.wm_review_share)
+            if a.reset_review_share:
+                from supermimic.core.active_curriculum import ScenarioResets
+                review.resets = ScenarioResets(env, review, a.reset_review_share)
             if resume:
                 review.stats.copy_(ck['scenario_stats'])
         if hasattr(heads,'bind_context'):
@@ -367,6 +379,15 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
             start_update=a.wm_pretrain_updates
             if not a.bootstrap_only and a.updates<=start_update:
                 raise ValueError('Total iterations must exceed WM-only startup iterations')
+        if a.scenario_screen_every:
+            from supermimic.core.active_curriculum import ScenarioBank
+            review.bank = ScenarioBank(env, review, a.scenario_screen_batch)
+            if resume:
+                review.bank.load_state_dict(ck['scenario_bank'])
+        if a.reset_review_share:
+            env.scenario_resets = review.resets
+            if resume and 'scenario_reset_totals' in ck:
+                review.resets.totals.copy_(ck['scenario_reset_totals'])
         accumulator=ck.get('collection_accumulator',0.) if resume else 0.
         prior_wall=ck.get('training_wall_seconds',0.) if resume else 0.
         latest_metrics={};pending=[];timing_events=[];last_log=time.perf_counter();last_log_update=start_update
@@ -391,6 +412,10 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                      'sources':{}}
             if review is not None:
                 payload['scenario_stats'] = review.stats.clone()
+                if review.resets is not None:
+                    payload['scenario_reset_totals'] = review.resets.totals.clone()
+                if review.bank is not None:
+                    payload['scenario_bank'] = review.bank.state_dict()
             primary=a.output/f'{a.checkpoint_prefix}_{step}.pt'
             checkpointer.save(payload,primary,a.output/'last.pt')
             mode='queued async' if a.async_checkpoint else 'saved'
@@ -465,6 +490,8 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
             print(f'[SuperMimic] Freezing actor for {a.actor_warmup_updates} updates (steps {start_update+1}..{freeze_until}) to warm up critic & world model.',flush=True)
         for step in range(start_update+1,a.updates+1):
             freeze_actor=(step<=freeze_until)
+            if review is not None and (review.bank is not None or review.resets is not None or review.wm_share):
+                review.begin_update(step - a.wm_pretrain_updates, replay, train_ids, engine, a.scenario_screen_every)
             wm_batches = a.wm_late_batches if a.wm_switch_update and step >= a.wm_switch_update else a.wm_batches
             rate=learning_rate(a.actor_lr,step-1,a.lr_decay_updates)
             wm_rate=learning_rate(2e-4,step-1,a.lr_decay_updates)
@@ -480,7 +507,7 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 e6=torch.cuda.Event(enable_timing=True);e7=torch.cuda.Event(enable_timing=True)
                 e0.record()
                 collector.collect(collect_steps,step-1);e1.record()
-                windows=replay.sample_prefix_batches(wm_batches,a.wm_batch_size,8,train_ids,wm_keys);e2.record()
+                windows=replay.sample_prefix_batches(wm_batches,a.wm_batch_size,8,train_ids,wm_keys,review=review);e2.record()
                 wm_loss,wm_stats=run_wm(windows)
                 del windows  # release the full gather before actor allocation
                 e3.record()
@@ -504,7 +531,7 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 timing_events.append((e0,e1,e2,e3,e4,e5,e6,e7))
             else:
                 t0=time.perf_counter();collector.collect(collect_steps,step-1)
-                t1=time.perf_counter();windows=replay.sample_prefix_batches(wm_batches,a.wm_batch_size,8,train_ids,wm_keys)
+                t1=time.perf_counter();windows=replay.sample_prefix_batches(wm_batches,a.wm_batch_size,8,train_ids,wm_keys,review=review)
                 t2=time.perf_counter();wm_loss,wm_stats=run_wm(windows)
                 t3=time.perf_counter();metrics=discriminator.update(replay,train_ids,min(a.batch_size,a.wm_batch_size),return_tensors=True) if use_amp else {}
                 t4=time.perf_counter();starts=sample_starts(replay,train_ids,heads,a.batch_size,a.horizon,review)
@@ -548,6 +575,8 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 values=matrix.mean(0)
                 for i,key in enumerate(keys):
                     if key.endswith('_abs_max'):values[i]=matrix[:,i].amax()
+                    if key.startswith('scene_reset_') or key in ('scene_bank_slots', 'scene_probes'):
+                        values[i] = matrix[-1, i]
                 values=values.cpu().tolist()
                 if is_cuda:
                     torch.cuda.synchronize(a.device)
@@ -591,6 +620,9 @@ def main(argv=None,env_cfg=None,compatibility_config=None):
                 if a.cuda_graphs:
                     latest_metrics.update(graph_wm=int(wm_step.captured), graph_actor=int(run_actor.captured),
                                           graph_critic=int(run_critic.captured))
+                if a.reset_review_share:
+                    pending_first = review.resets.active & (env.episode_length_buf == 0)
+                    latest_metrics['scene_reset_pending'] = int(pending_first.sum())
                 progress(latest_metrics,a.updates,a.terminal_format)
                 last_collection_steps=collector.total_steps
                 if writer is not None:

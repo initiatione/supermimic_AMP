@@ -318,7 +318,7 @@ class TaskImagination:
             reward,score=self.amp.reward(features[:-1].flatten(0,1),features[1:].flatten(0,1),rewards.flatten())
         return reward.float().reshape(h,b),score.float().reshape(h,b)
 
-    def __call__(self, starts):
+    def __call__(self, starts, *, screen_only=False):
         state, history = starts['state'][:, 0], starts['task/observation_history'][:, 0]
         previous = starts['task/previous_action'][:, 0]
         task = {k:starts['task/'+k][:, 0] for k in TASK_KEYS}
@@ -358,6 +358,9 @@ class TaskImagination:
             terminal = self.value_input(state, previous, context)
             values_chunks.append(terminal.detach()[None])
             x = cat(values_chunks)
+            if screen_only:
+                from .scenario import imagined_risk
+                return imagined_risk(cat(conts_chunks), cat(modes_chunks), cat(timeouts_chunks))
             states = cat(states_chunks)
             actions = cat(actions_chunks)
             prevs = cat(prevs_chunks)

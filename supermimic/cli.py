@@ -62,6 +62,14 @@ class SuperMimicConfig:
     clearance_margin: float | None = None
     clearance_recovery_scale: float | None = None
     review_share: float | None = None
+    """Fraction of Actor starts drawn by scenario risk."""
+    reset_review_share: float | None = None
+    """Probability of a targeted training reset after pretraining."""
+    wm_review_share: float | None = None
+    """Fraction of each WM minibatch drawn by scenario risk."""
+    scenario_screen_every: int | None = None
+    """Probe stored terrain states with alternative commands every N updates (0 disables)."""
+    scenario_screen_batch: int | None = None
     wm_switch_update: int | None = None
     wm_late_batches: int | None = None
     evaluate: bool = False
@@ -158,7 +166,8 @@ def build_arguments(task_id,cfg,log_dir,device):
             'gae_lambda':agent.algorithm.lam}
     values.update({k:v for k,v in asdict(sm).items() if k in ('wm_batch_size','buffer_steps','warmup_steps','horizon','wm_batches','wm_pretrain_updates','wm_width','exploration_initial','wm_microbatch','lr_decay_updates','discriminator_lr','compile_mode','compile_chunk','actor_warmup_updates')})
     for opt_key in ('clearance_weight', 'clearance_margin', 'clearance_recovery_scale',
-                    'review_share', 'wm_switch_update', 'wm_late_batches', 'batch_size', 'actor_microbatch', 'exploration_final', 'exploration_decay_updates',
+                    'review_share', 'reset_review_share', 'wm_review_share',
+                    'scenario_screen_every', 'scenario_screen_batch', 'wm_switch_update', 'wm_late_batches', 'batch_size', 'actor_microbatch', 'exploration_final', 'exploration_decay_updates',
                     'holdout_fraction', 'critic_value_clamp', 'actor_hidden_dims'):
         opt_val = getattr(sm, opt_key)
         if opt_val is not None:

@@ -99,7 +99,7 @@ class FastP4:
     def _wm_loss_and_stats(self,window):
         return rollout_loss(self.wm,window,return_groups=True)
 
-    def __call__(self,starts):
+    def __call__(self, starts, *, screen_only=False):
         state=starts['state'][:,0];history=starts['task/observation_history'][:,0]
         previous=starts['task/previous_action'][:,0];context=starts['context'][:,0]
         task={k:starts['task/'+k][:,0] for k in TASK_KEYS}
@@ -125,6 +125,9 @@ class FastP4:
             for idx,k in enumerate(TASK_KEYS):
                 tasks_chunks[k].append(out[off+8+idx])
         cat=lambda xs: xs[0] if len(xs)==1 else torch.cat(xs,dim=0)
+        if screen_only:
+            from .scenario import imagined_risk
+            return imagined_risk(cat(conts_chunks), cat(modes_chunks), cat(timeouts_chunks))
         states=cat(states_chunks);actions=cat(actions_chunks);prevs=cat(prevs_chunks);commands=cat(commands_chunks)
         modes=cat(modes_chunks);timeouts=cat(timeouts_chunks);continuations=cat(conts_chunks);contacts=cat(contacts_chunks)
         rewards, scores, cost = self.reward(states,actions,prevs,commands,modes,timeouts,continuations,contacts)

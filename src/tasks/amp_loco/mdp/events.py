@@ -151,6 +151,9 @@ class MotionResetManager:
 
         # Split into delay envs and normal envs.
         delay_mask = self._get_delay_env_mask(env)
+        practice = getattr(env, 'scenario_resets', None)
+        if practice is not None:
+            practice.prepare(env_ids, delay_mask)
         if delay_mask is not None:
             is_delay = delay_mask[env_ids]
             delay_ids = env_ids[is_delay]
